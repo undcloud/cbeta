@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../scripture/index_update_service.dart';
+import '../common/app_log.dart';
 import 'catalog_cache.dart';
 import 'catalog_store.dart';
 import 'download_manager.dart';
@@ -135,7 +136,6 @@ class UpdateManager extends ChangeNotifier {
   String? _releaseVersion;
   bool _notificationActive = false;
   bool _notificationStarted = false;
-  DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastNotification = DateTime.fromMillisecondsSinceEpoch(0);
 
   UpdateStatus get status => _status;
@@ -244,6 +244,7 @@ class UpdateManager extends ChangeNotifier {
   /// 開始新的更新，或接續既有任務。回傳 false 表示目前不能開始。
   Future<bool> start() async {
     if (isUpdating || _downloads.isDownloading) return false;
+    AppLog.op('update.catalog');
     final exhausted =
         _status == UpdateStatus.failed && _catalogDone && _pending.isEmpty;
     if (!_taskActive || _status == UpdateStatus.completed || exhausted) {
@@ -258,7 +259,7 @@ class UpdateManager extends ChangeNotifier {
         : UpdateStage.checkingCatalog;
     _message = _catalogDone ? '準備下載新增經文…' : '檢查經目更新…';
     _stageFraction = 0;
-    _notify(force: true);
+    _notify();
     unawaited(_startNotification());
     unawaited(_run(++_generation));
     return true;
@@ -279,18 +280,21 @@ class UpdateManager extends ChangeNotifier {
 
   void pause() {
     if (_status != UpdateStatus.running || _pauseRequested) return;
+    AppLog.op('update.pause');
     _pauseRequested = true;
     _message = '正在暫停…';
-    _notify(force: true);
+    _notify();
   }
 
   void resume() {
     if (isUpdating || !canResume) return;
+    AppLog.op('update.resume');
     unawaited(start());
   }
 
   /// 刪除更新任務；已新增的經文與經目檔案不會被還原。
   void deleteTask() {
+    AppLog.op('update.delete');
     _generation++;
     _removed = true;
     _pauseRequested = false;
@@ -323,6 +327,7 @@ class UpdateManager extends ChangeNotifier {
   /// 使用者確認後清掉下架提示；本機經卷與下載紀錄保持不動。
   void clearOrphanedWorks() {
     if (_orphanedWorks.isEmpty && _removedCount == 0) return;
+    AppLog.op('update.clear_orphaned');
     _orphanedWorks.clear();
     _removedCount = 0;
     unawaited(_persistOrphaned());
@@ -348,7 +353,7 @@ class UpdateManager extends ChangeNotifier {
         _totalBytes = 0;
         _sessionBytes = 0;
         _speedSamples.clear();
-        _notify(force: true);
+        _notify();
 
         final completed = await _downloadNewWork(work, generation);
         if (generation != _generation || _removed) return;
@@ -358,7 +363,7 @@ class UpdateManager extends ChangeNotifier {
         _checked++;
         _stageFraction = _totalWorks == 0 ? 1 : _checked / _totalWorks;
         await _persist();
-        _notify(force: true);
+        _notify();
       }
 
       if (generation != _generation || _removed) return;
@@ -371,7 +376,7 @@ class UpdateManager extends ChangeNotifier {
         _currentWork = null;
         _stopNotification();
         await _persist();
-        _notify(force: true);
+        _notify();
         return;
       }
 
@@ -383,7 +388,7 @@ class UpdateManager extends ChangeNotifier {
       _message = _summary();
       _stopNotification();
       await _clearPersisted();
-      _notify(force: true);
+      _notify();
       _refreshIndexesIfNeeded();
     } on CatalogUpdatePaused {
       if (generation == _generation) {
@@ -395,7 +400,7 @@ class UpdateManager extends ChangeNotifier {
         _currentWork = null;
         _stopNotification();
         await _persist();
-        _notify(force: true);
+        _notify();
       }
     } catch (error) {
       if (generation == _generation) {
@@ -405,7 +410,7 @@ class UpdateManager extends ChangeNotifier {
         _currentWork = null;
         _stopNotification();
         await _persist();
-        _notify(force: true);
+        _notify();
         _refreshIndexesIfNeeded();
       }
     }
@@ -422,7 +427,7 @@ class UpdateManager extends ChangeNotifier {
     _stage = UpdateStage.checkingCatalog;
     _message = '檢查經目更新…';
     _stageFraction = 0;
-    _notify(force: true);
+    _notify();
 
     Set<String>? oldWorks;
     try {
@@ -440,7 +445,7 @@ class UpdateManager extends ChangeNotifier {
             ? UpdateStage.downloadingCatalog
             : UpdateStage.checkingCatalog;
         if (fraction != null) _stageFraction = fraction.clamp(0.0, 0.95);
-        _notify(force: true);
+        _notify();
       },
       isCancelled: () =>
           generation != _generation || _pauseRequested || _removed,
@@ -484,7 +489,7 @@ class UpdateManager extends ChangeNotifier {
     }
 
     await _persist();
-    _notify(force: true);
+    _notify();
   }
 
   Future<Set<String>?> _catalogWorkIds() async {
@@ -560,7 +565,7 @@ class UpdateManager extends ChangeNotifier {
     if (_pauseRequested) return false;
 
     _totalBytes = head.contentLength ?? 0;
-    _notify(force: true);
+    _notify();
 
     WorkArchive? archive;
     try {
@@ -730,17 +735,13 @@ class UpdateManager extends ChangeNotifier {
         _speedSamples.first.time.isBefore(cutoff)) {
       _speedSamples.removeAt(0);
     }
-    _notify();
+    // 面板只按工作量（每部作品、每個經目檔案）刷新；傳輸中的字節只推
+    // 原生通知欄，避免每秒重繪面板。
+    _updateNotification();
   }
 
-  void _notify({bool force = false}) {
-    final now = DateTime.now();
-    if (!force &&
-        now.difference(_lastNotify) < const Duration(milliseconds: 500)) {
-      return;
-    }
-    _lastNotify = now;
-    _updateNotification(force: force);
+  void _notify() {
+    _updateNotification(force: true);
     notifyListeners();
   }
 

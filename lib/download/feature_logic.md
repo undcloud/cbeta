@@ -14,7 +14,7 @@
 - `showOfflineDataManager(context)`：通过 `common/app_nav.dart` 的
   `navigatorKey` 取 rootContext 再打开面板（通知栏入口用）；
 - `DownloadInfoButton`：首页工具栏图标，监听各下载 manager，
-  进行中闪烁，点击打开面板；
+  进行中常亮绿色（不闪烁），点击打开面板；
 - `DownloadStatusPanel`：CBETA 与镜像两种方式互斥，共用同一个
   「經文下載」进度区（暂停/继续/进度条）；CBETA 显示部/卷与当前经卷，
   镜像按下载字节或解压作品数显示，完成后显示镜像版本与 ZIP 位置。
@@ -24,6 +24,18 @@
   `cbeta_sidx/`（经卷 `.json` 不动），重建是逐卷增量重建，用来量测索引
   效果而不必重新下载经文；由 `searchIndexDebugEntriesVisible` 控制显隐，
   调试结束后改成 `false` 即隐藏。
+- debug（Android）面板还会显示「從本機 ZIP 匯入」「匯出日誌」「查看日誌」「存到 Download」和日志路径：
+  前者跳过镜像下载直接解压本地全量 ZIP；「匯出日誌」分享 `common/app_log.dart`
+  写出的 `app.log`（含轮替档 `app.log.1` 与 `native_crash.log`）；
+  「查看日誌」在 App 内显示 `memory.log` CSV 表与 `app.log` 最后 150 行，
+  并附 `native_crash.log`；「存到 Download」用 MediaStore 分开写两个公有文件：
+  简洁的 `Download/xuefo_logs/xuefo_memory_log.txt`（`memory.log.1` 在前、
+  `memory.log` 在后，合并成一张只有单一表头的 CSV，旧格式自动转换）和
+  详细的 `Download/xuefo_logs/xuefo_debug_log.txt`
+  （`app.log`/`app.log.1`/`native_crash.log`）。Android 10+，写前先清空
+  该目录旧档；debug 版启动约 2 秒后与每次导入结束时会自动刷新这两个公有
+  文件，面板按钮只是手动立刻刷新；应用分身无法 `run-as`、分享或复制失败时
+  用这个取回崩溃日志。
 - 面板会显示 `IndexUpdateService` 的背景「搜尋索引更新」进度（准备中／
   重建中／完成／失败）。APP 升级后若代码索引版本高于本机
   `cbeta_sidx_index_version`，启动时会自动在背景重建；下載或經文更新
@@ -31,13 +43,29 @@
 
 ## 注意
 
-- 面板销毁时经 `onDisposed` 重置单例标记；
+- 面板销毁时经 `onDisposed` 重置单例标记，并在 `showDownloadStatusPanel`
+  结束处写 `panel.close` 日志（与 `panel.open` 配对判断面板是否一直开着）；
 - 通知与角标遵循「无常驻闪爖动画」惯例，进度变化靠 `AnimatedBuilder`
   监听 manager notifier。
+- 面板不再整张共用一个 `Listenable.merge`：标题/统计行、經目更新、經文下載、
+  搜尋索引、下載隊列、詞典下載各自一个 `AnimatedBuilder`（`_section`），
+  manager 通知时只重建对应区块。整张面板同时订阅五个 manager 时，任一
+  500ms 字节通知都会重绘所有区块，debug 实测每秒吃掉 2MB 以上 native 高水位。
+- 各下载器的面板刷新都按工作量推进：經文下載按每卷落盘/每部作品，經目更新
+  按每部作品与每个端目文件，詞典下載按 1%（夹在 1–8MB）字节步进，镜像下载
+  按 1%（夹在 8–32MB）字节步进，镜像解压每 256 部、建索引每 512 卷各刷新
+  一次；传输中的字节只推原生通知栏（自带节流），不再按秒重绘面板。
+  镜像导入的 `registerImportedVolumes` / `flushImportProgress` /
+  `importVolumes` 不逐部 `notifyListeners()`，debug 与 release 行为一致，
+  统一由 `MirrorImporter` 的工作量刷新驱动。
 - 每卷经文写完（`_storeVolume`）就把索引建置工作交给
   `offlineIndexQueue`，下载/更新结束前 `flush()`；`.json` 仍是真相源，
   写档会让旧段记录因戳记不符而失效，由队列在背景追加新记录。首次离线
   搜索因此不再承担两万多卷的建索引成本。
+- 导入/下载期间的建索引使用 `OfflineIndexQueue` 自己的 worker 池，不占用
+  搜索的常驻池；匯入结束（成功、失败或取消）调用 `releaseWorkers()` 释放，
+  避免全藏导入后 4 个索引 worker 的堆和缓存长期留在进程里。搜索池仍按需
+  另建，互不影响。
 - 背景索引重建与下载/更新共用段锁，不会互相破坏；但重建会在每批（64 卷）
   前检查 `DownloadManager`／`UpdateManager`，有下载或更新时先暂缓，避免
   抢 worker 与拖慢用户主动发起的下载。
@@ -71,6 +99,18 @@
 - 統計口徑：`downloadedWorkCount` 是「至少一卷」的作品數；
   `completeWorkCount`（完整）與 `partialWorkCount`（部分）分開呈現，避免與
   未完成清單相加時重複計算部分下載作品（例如 4858 + 80 = 4938 的假象）。
+- 兩個統計不再從 `_versions` 逐 key `split(':')` 重建集合：`_recordVersion`
+  增量維護每部作品的已下載卷數與作品集合，面板每幀查詢只做一次 map 走訪。
+  （2026-11-22 全量匯入實測：這一項與下面 flush 的改動合起來只讓結束 RSS
+  從 2139 MB 降到 2001 MB，其餘漲幅尚未歸因；不再改參數猜原因，改用
+  `event=call` 呼叫級日誌在模組入口量 rss/peak，見 `docs/debug_logs.md`。）
+- `DownloadStore.saveVersions`/`saveWorkJuans` 逐條編碼後寫入 `*.json.tmp` 再
+  rename，不再 `jsonEncode(整個 Map)`：後者在 2.2 萬條記錄時會同時存活
+  「巢狀 Map 副本 + 數 MB 字串」，每次 flush 都把 debug VM 堆高水位推高
+  8～12 MB 且不回落。字串只在累積滿 64 KB 時才交給 `IOSink`：第一版逐條
+  `sink.write` 讓最後一次 flush 從 250 ms 變成 4664 ms（桌面實測 22150 次
+  write 的 `close` 要 160 ms，湊成 15 次只要 0.6 ms）。檔名、欄位與 JSON
+  結構完全不變（有測試逐字比對 4000 條記錄與 `jsonEncode` 的輸出）。
 
 ### 經目更新（只差分清單，不猜測經文內容是否變動）
 

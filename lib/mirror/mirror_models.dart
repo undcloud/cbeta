@@ -151,6 +151,100 @@ class MirrorLocalState {
   }
 }
 
+/// 下載/匯入中斷時寫入的本機快照，讓 APP 重啟後仍能看到進度並繼續。
+@immutable
+class MirrorPendingState {
+  const MirrorPendingState({
+    this.release = '',
+    this.etag = '',
+    this.totalBytes = 0,
+    this.receivedBytes = 0,
+    this.totalWorks = 0,
+    this.works = 0,
+    this.juans = 0,
+    this.phase = MirrorImportPhase.cancelled,
+    this.updatedAt,
+  });
+
+  static const _prefsKey = 'mirror_pending_state';
+
+  final String release;
+  final String etag;
+  final int totalBytes;
+  final int receivedBytes;
+  final int totalWorks;
+  final int works;
+  final int juans;
+  final MirrorImportPhase phase;
+  final DateTime? updatedAt;
+
+  /// 只有真的寫入過資料才值得在重啟後顯示「繼續下載」。
+  bool get isResumable => receivedBytes > 0 || works > 0;
+
+  bool get fullyDownloaded => totalBytes > 0 && receivedBytes >= totalBytes;
+
+  Map<String, Object?> toJson() => {
+    'release': release,
+    'etag': etag,
+    'totalBytes': totalBytes,
+    'receivedBytes': receivedBytes,
+    'totalWorks': totalWorks,
+    'works': works,
+    'juans': juans,
+    'phase': phase.name,
+    'updatedAt': updatedAt?.toIso8601String(),
+  };
+
+  factory MirrorPendingState.fromJson(Map<String, dynamic> json) =>
+      MirrorPendingState(
+        release: json['release'] as String? ?? '',
+        etag: json['etag'] as String? ?? '',
+        totalBytes: json['totalBytes'] as int? ?? 0,
+        receivedBytes: json['receivedBytes'] as int? ?? 0,
+        totalWorks: json['totalWorks'] as int? ?? 0,
+        works: json['works'] as int? ?? 0,
+        juans: json['juans'] as int? ?? 0,
+        phase: MirrorImportPhase.values.firstWhere(
+          (value) => value.name == json['phase'],
+          orElse: () => MirrorImportPhase.cancelled,
+        ),
+        updatedAt: MirrorLocalState._parseDate(json['updatedAt']),
+      );
+
+  static Future<MirrorPendingState?> load() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return MirrorPendingState.fromJson(decoded);
+      }
+    } catch (error) {
+      debugPrint('讀取鏡像中斷進度失敗: $error');
+    }
+    return null;
+  }
+
+  Future<void> save() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsKey, jsonEncode(toJson()));
+    } catch (error) {
+      debugPrint('儲存鏡像中斷進度失敗: $error');
+    }
+  }
+
+  static Future<void> clear() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefsKey);
+    } catch (error) {
+      debugPrint('清除鏡像中斷進度失敗: $error');
+    }
+  }
+}
+
 enum MirrorImportPhase {
   idle,
   probing,
@@ -172,6 +266,8 @@ class MirrorImportProgress {
     this.works = 0,
     this.juans = 0,
     this.totalWorks = 0,
+    this.indexDone = 0,
+    this.indexTotal = 0,
     this.currentWork,
     this.message,
     this.speedBytesPerSecond = 0,
@@ -183,6 +279,8 @@ class MirrorImportProgress {
   final int works;
   final int juans;
   final int totalWorks;
+  final int indexDone;
+  final int indexTotal;
   final String? currentWork;
   final String? message;
   final double speedBytesPerSecond;

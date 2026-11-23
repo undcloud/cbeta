@@ -1,12 +1,18 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kDebugMode, kIsWeb;
 import 'package:flutter/material.dart' hide Text;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, PlatformException;
+import 'package:share_plus/share_plus.dart';
+import '../common/app_log.dart';
 import '../dictionary/fodict_download_manager.dart';
 import '../download/download_manager.dart';
 import '../download/download_models.dart';
 import '../download/update_manager.dart';
 import '../mirror/mirror_importer.dart';
 import '../mirror/mirror_models.dart';
+import '../mirror/mirror_storage.dart';
 import '../common/app_nav.dart';
 import '../scripture/index_maintenance.dart';
 import '../scripture/index_update_service.dart';
@@ -29,6 +35,7 @@ bool _downloadStatusPanelOpen = false;
 
 Future<void> showDownloadStatusPanel(BuildContext context) async {
   if (_downloadStatusPanelOpen) return;
+  AppLog.op('panel.open');
   _downloadStatusPanelOpen = true;
   try {
     await showModalBottomSheet<void>(
@@ -39,6 +46,7 @@ Future<void> showDownloadStatusPanel(BuildContext context) async {
     );
   } finally {
     _downloadStatusPanelOpen = false;
+    AppLog.op('panel.close');
   }
 }
 
@@ -52,17 +60,10 @@ class DownloadInfoButton extends StatefulWidget {
   State<DownloadInfoButton> createState() => _DownloadInfoButtonState();
 }
 
-class _DownloadInfoButtonState extends State<DownloadInfoButton>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _flashController;
-
+class _DownloadInfoButtonState extends State<DownloadInfoButton> {
   @override
   void initState() {
     super.initState();
-    _flashController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 800),
-    );
     downloadManager.addListener(_onManagerChanged);
     fodictDownloadManager.addListener(_onManagerChanged);
     updateManager.addListener(_onManagerChanged);
@@ -71,16 +72,6 @@ class _DownloadInfoButtonState extends State<DownloadInfoButton>
   }
 
   void _onManagerChanged() {
-    if (downloadManager.isDownloading ||
-        fodictDownloadManager.isDownloading ||
-        updateManager.isUpdating ||
-        indexUpdateService.isActive ||
-        mirrorImporter.isImporting) {
-      if (!_flashController.isAnimating) _flashController.repeat(reverse: true);
-    } else {
-      _flashController.stop();
-      _flashController.reset();
-    }
     if (mounted) setState(() {});
   }
 
@@ -91,31 +82,26 @@ class _DownloadInfoButtonState extends State<DownloadInfoButton>
     updateManager.removeListener(_onManagerChanged);
     indexUpdateService.removeListener(_onManagerChanged);
     mirrorImporter.removeListener(_onManagerChanged);
-    _flashController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final isDownloading =
+    final active =
         downloadManager.isDownloading ||
         fodictDownloadManager.isDownloading ||
         updateManager.isUpdating ||
         indexUpdateService.isActive ||
         mirrorImporter.isImporting;
-    final idleColor = Theme.of(context).colorScheme.onSurface;
-    return AnimatedBuilder(
-      animation: _flashController,
-      builder: (context, _) {
-        final iconColor = isDownloading
-            ? (_flashController.value < 0.5 ? idleColor : Colors.green)
-            : null;
-        return IconButton(
-          tooltip: displayText('下載管理', context),
-          onPressed: widget.onPressed,
-          icon: Icon(Icons.info_outline_rounded, color: iconColor),
-        );
-      },
+    return IconButton(
+      tooltip: displayText('下載管理', context),
+      onPressed: widget.onPressed,
+      // 工作中固定亮綠、不閃爍：閃爍要 60fps 持續重繪，匯入時會持續
+      // 推高 native 記憶體，也會讓「是否還在跑」更難一眼判斷。
+      icon: Icon(
+        Icons.info_outline_rounded,
+        color: active ? Colors.green.shade600 : null,
+      ),
     );
   }
 }
@@ -133,6 +119,9 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
   /// 除錯入口的回報文字；null 時顯示固定說明。
   String? _indexStatus;
   bool _indexRebuilding = false;
+  bool _copyingLocalZip = false;
+  bool _exportingLog = false;
+  bool _savingLog = false;
 
   @override
   void dispose() {
@@ -142,165 +131,183 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
 
   @override
   Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        16,
+        16,
+        16,
+        MediaQuery.of(context).viewInsets.bottom + 16,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              displayText('下載管理', context),
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 4),
+            _section([
+              downloadManager,
+              updateManager,
+              mirrorImporter,
+            ], _buildHeader),
+            const SizedBox(height: 16),
+            _section([updateManager], _buildUpdateSection),
+            _section([
+              downloadManager,
+              mirrorImporter,
+              updateManager,
+            ], _buildDownloadSection),
+            _section([indexUpdateService], _buildIndexUpdateSection),
+            _section([downloadManager], _buildQueueSection),
+            const SizedBox(height: 16),
+            const Divider(),
+            _section([fodictDownloadManager], _buildFodictDownloadSection),
+            if (!kIsWeb && searchIndexDebugEntriesVisible) ...[
+              const SizedBox(height: 16),
+              const Divider(),
+              _section([indexUpdateService], _buildIndexDebugSection),
+            ],
+            const SizedBox(height: 16),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: Text(displayText('關閉', context)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 各區塊只訂閱自己的 manager：通知時只重建這一塊。
+  ///
+  /// 以前整張面板共用一個 `Listenable.merge`，任一下載器每秒通知都會
+  /// 重繪所有區塊（數十個 Text + 進度條），debug 實測每秒吃掉 2MB 以上
+  /// native 高水位，所以按區塊切開。
+  Widget _section(
+    List<Listenable> listenables,
+    List<Widget> Function(BuildContext context) builder,
+  ) {
     return AnimatedBuilder(
-      animation: Listenable.merge([
-        downloadManager,
-        fodictDownloadManager,
-        updateManager,
-        indexUpdateService,
-        mirrorImporter,
-      ]),
-      builder: (context, _) {
-        final manager = downloadManager;
-        final queue = manager.queue;
-        final pendingGroups =
-            <({DownloadGroup group, List<DownloadItem> items})>[];
-        for (final group in queue) {
-          final items = group.items
-              .where((item) => !manager.isItemComplete(item))
-              .toList();
-          if (items.isNotEmpty) {
-            pendingGroups.add((group: group, items: items));
-          }
-        }
-        return Padding(
-          padding: EdgeInsets.fromLTRB(
-            16,
-            16,
-            16,
-            MediaQuery.of(context).viewInsets.bottom + 16,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  displayText('下載管理', context),
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        displayText(
-                          '完整下載 ${manager.completeWorkCount} 部 · '
-                          '部分下載 ${manager.partialWorkCount} 部 · '
-                          '共 ${manager.downloadedJuanCount} 卷',
-                          context,
-                        ),
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    TextButton.icon(
-                      onPressed:
-                          manager.isDownloading || mirrorImporter.isImporting
-                          ? null
-                          : () => _confirmUpdate(context),
-                      icon: const Icon(Icons.sync_rounded, size: 18),
-                      label: Text(
-                        displayText(
-                          updateManager.canResume ? '繼續更新' : '更新經目',
-                          context,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                ..._buildUpdateSection(context),
-                ..._buildDownloadSection(context),
-                ..._buildIndexUpdateSection(context),
-                if (pendingGroups.isNotEmpty) ...[
-                  const SizedBox(height: 16),
-                  const Divider(),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          displayText(
-                            '下載隊列（${manager.pendingWorkCount} 部未完成）',
-                            context,
-                          ),
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: displayText('刪除所有下載任務', context),
-                        icon: const Icon(Icons.delete_sweep_outlined),
-                        onPressed: () {
-                          manager.clearQueue();
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(displayText('已清除所有下載任務', context)),
-                            ),
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 200),
-                    child: ListView.builder(
-                      shrinkWrap: true,
-                      itemCount: pendingGroups.length,
-                      itemBuilder: (context, index) {
-                        final entry = pendingGroups[index];
-                        final group = entry.group;
-                        final juanCount = entry.items.fold<int>(
-                          0,
-                          (sum, item) =>
-                              sum + manager.pendingJuans(item).length,
-                        );
-                        return ListTile(
-                          dense: true,
-                          title: Text(
-                            displayText(
-                              group.label.replaceFirst(
-                                RegExp(r'（\d+ 部）\s*$'),
-                                '（${entry.items.length} 部）',
-                              ),
-                              context,
-                            ),
-                          ),
-                          subtitle: Text(
-                            displayText(
-                              '${entry.items.length} 部經典 · $juanCount 卷',
-                              context,
-                            ),
-                          ),
-                          trailing: IconButton(
-                            tooltip: displayText('移除此下載任務', context),
-                            icon: const Icon(Icons.delete_outline),
-                            onPressed: () => manager.removeFromQueue(group.id),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 16),
-                const Divider(),
-                ..._buildFodictDownloadSection(context),
-                if (!kIsWeb && searchIndexDebugEntriesVisible) ...[
-                  const SizedBox(height: 16),
-                  const Divider(),
-                  ..._buildIndexDebugSection(context),
-                ],
-                const SizedBox(height: 16),
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: Text(displayText('關閉', context)),
-                ),
-              ],
+      animation: listenables.length == 1
+          ? listenables.single
+          : Listenable.merge(listenables),
+      builder: (context, _) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: builder(context),
+      ),
+    );
+  }
+
+  List<Widget> _buildHeader(BuildContext context) {
+    final manager = downloadManager;
+    return [
+      Row(
+        children: [
+          Expanded(
+            child: Text(
+              displayText(
+                '完整下載 ${manager.completeWorkCount} 部 · '
+                '部分下載 ${manager.partialWorkCount} 部 · '
+                '共 ${manager.downloadedJuanCount} 卷',
+                context,
+              ),
+              style: Theme.of(context).textTheme.bodySmall,
             ),
           ),
-        );
-      },
-    );
+          const SizedBox(width: 8),
+          TextButton.icon(
+            onPressed: manager.isDownloading || mirrorImporter.isImporting
+                ? null
+                : () => _confirmUpdate(context),
+            icon: const Icon(Icons.sync_rounded, size: 18),
+            label: Text(
+              displayText(updateManager.canResume ? '繼續更新' : '更新經目', context),
+            ),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  List<Widget> _buildQueueSection(BuildContext context) {
+    final manager = downloadManager;
+    final pendingGroups = <({DownloadGroup group, List<DownloadItem> items})>[];
+    for (final group in manager.queue) {
+      final items = group.items
+          .where((item) => !manager.isItemComplete(item))
+          .toList();
+      if (items.isNotEmpty) {
+        pendingGroups.add((group: group, items: items));
+      }
+    }
+    if (pendingGroups.isEmpty) return const [];
+    return [
+      const SizedBox(height: 16),
+      const Divider(),
+      Row(
+        children: [
+          Expanded(
+            child: Text(
+              displayText('下載隊列（${manager.pendingWorkCount} 部未完成）', context),
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ),
+          IconButton(
+            tooltip: displayText('刪除所有下載任務', context),
+            icon: const Icon(Icons.delete_sweep_outlined),
+            onPressed: () {
+              manager.clearQueue();
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(displayText('已清除所有下載任務', context))),
+              );
+            },
+          ),
+        ],
+      ),
+      const SizedBox(height: 8),
+      ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 200),
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: pendingGroups.length,
+          itemBuilder: (context, index) {
+            final entry = pendingGroups[index];
+            final group = entry.group;
+            final juanCount = entry.items.fold<int>(
+              0,
+              (sum, item) => sum + manager.pendingJuans(item).length,
+            );
+            return ListTile(
+              dense: true,
+              title: Text(
+                displayText(
+                  group.label.replaceFirst(
+                    RegExp(r'（\d+ 部）\s*$'),
+                    '（${entry.items.length} 部）',
+                  ),
+                  context,
+                ),
+              ),
+              subtitle: Text(
+                displayText(
+                  '${entry.items.length} 部經典 · $juanCount 卷',
+                  context,
+                ),
+              ),
+              trailing: IconButton(
+                tooltip: displayText('移除此下載任務', context),
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () => manager.removeFromQueue(group.id),
+              ),
+            );
+          },
+        ),
+      ),
+    ];
   }
 
   Future<void> _confirmUpdate(BuildContext context) async {
@@ -398,7 +405,7 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
               ),
               onPressed: updateManager.isUpdating
                   ? null
-                  : () => unawaited(importer.start()),
+                  : () => unawaited(importer.resume()),
               icon: const Icon(Icons.play_arrow_rounded),
             )
           else if (cbetaActive)
@@ -419,8 +426,296 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
         ..._buildMirrorProgress(context)
       else
         ..._buildCbetaProgress(context),
+      if (kDebugMode &&
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.android)
+        ..._buildLocalZipDebug(),
       const SizedBox(height: 12),
     ];
+  }
+
+  /// debug 專用：直接挑選本機全量 ZIP 匯入，跳過鏡像探測與下載。
+  List<Widget> _buildLocalZipDebug() {
+    return [
+      Wrap(
+        spacing: 4,
+        children: [
+          TextButton.icon(
+            onPressed: _copyingLocalZip || mirrorImporter.isImporting
+                ? null
+                : () => unawaited(_importLocalZip()),
+            icon: const Icon(Icons.folder_zip_outlined, size: 18),
+            label: Text(displayText('從本機 ZIP 匯入（debug）', context)),
+          ),
+          TextButton.icon(
+            onPressed: _exportingLog
+                ? null
+                : () => unawaited(_exportDebugLog()),
+            icon: const Icon(Icons.description_outlined, size: 18),
+            label: Text(displayText('匯出日誌（debug）', context)),
+          ),
+          TextButton.icon(
+            onPressed: () => unawaited(_showLogDialog()),
+            icon: const Icon(Icons.article_outlined, size: 18),
+            label: Text(displayText('查看日誌（debug）', context)),
+          ),
+          TextButton.icon(
+            onPressed: _savingLog
+                ? null
+                : () => unawaited(_saveLogToDownloads()),
+            icon: const Icon(Icons.save_alt_outlined, size: 18),
+            label: Text(displayText('存到 Download（debug）', context)),
+          ),
+        ],
+      ),
+      if (AppLog.filePath != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Text(
+            displayText('日誌：${AppLog.filePath}', context),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ),
+      if (_copyingLocalZip)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Row(
+            children: [
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 8),
+              Text(displayText('正在複製 ZIP 到暫存目錄…', context)),
+            ],
+          ),
+        ),
+    ];
+  }
+
+  Future<void> _exportDebugLog() async {
+    AppLog.op('log.share');
+    setState(() => _exportingLog = true);
+    try {
+      AppLog.info('[ui] export log requested');
+      AppLog.flush();
+      final files = await AppLog.exportFiles();
+      if (!mounted) return;
+      if (files.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(displayText('目前沒有可匯出的日誌', context))),
+        );
+        return;
+      }
+      final box = context.findRenderObject() as RenderBox?;
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [for (final path in files) XFile(path)],
+          subject: 'xuefo debug log',
+          text: 'xuefo debug 日誌\n${AppLog.filePath ?? ''}',
+          sharePositionOrigin: box == null
+              ? null
+              : box.localToGlobal(Offset.zero) & box.size,
+        ),
+      );
+    } catch (error, stack) {
+      AppLog.error('[ui] export log', error, stack);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(displayText('匯出日誌失敗：$error', context))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _exportingLog = false);
+    }
+  }
+
+  String _tailLines(String text, int maxLines) {
+    final lines = text.split('\n');
+    if (lines.length <= maxLines) return text;
+    return lines.sublist(lines.length - maxLines).join('\n');
+  }
+
+  Future<void> _showLogDialog() async {
+    AppLog.op('log.view');
+    AppLog.flush();
+    final appTail = await AppLog.tail();
+    final crashTail = await AppLog.crashTail();
+    final memoryTail = await AppLog.memoryTail();
+    final sections = <String>[
+      if (memoryTail.isNotEmpty) '===== memory.log =====\n$memoryTail',
+      if (appTail.isNotEmpty) appTail,
+      if (crashTail.isNotEmpty) '===== native_crash.log =====\n$crashTail',
+    ];
+    final text = sections.join('\n\n');
+    final shortSections = <String>[
+      if (memoryTail.isNotEmpty)
+        '===== memory.log =====\n${_tailLines(memoryTail, 80)}',
+      _tailLines(appTail, 60),
+      if (crashTail.isNotEmpty)
+        '===== native_crash.log =====\n${_tailLines(crashTail, 40)}',
+    ];
+    final shortText = shortSections.join('\n\n');
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(displayText('日誌（memory.log + app.log 最後 150 行）', context)),
+        content: SizedBox(
+          width: double.maxFinite,
+          height: 420,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              text,
+              style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: shortText));
+              if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(displayText('最後 60 行已複製', context))),
+                );
+              }
+            },
+            child: Text(displayText('複製最後 60 行', context)),
+          ),
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: text));
+              if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(displayText('日誌已複製', context))),
+                );
+              }
+            },
+            child: Text(displayText('複製全部', context)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(displayText('關閉', context)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _saveLogToDownloads() async {
+    AppLog.op('log.save');
+    setState(() => _savingLog = true);
+    try {
+      AppLog.flush();
+      final path = await MirrorStorage.exportDebugLogToDownloads();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            displayText(path == null ? '沒有可儲存的日誌' : '已存到 $path', context),
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(displayText('儲存日誌失敗：$error', context))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _savingLog = false);
+    }
+  }
+
+  Future<void> _importLocalZip() async {
+    if (mirrorImporter.isImporting) return;
+    AppLog.op('zip.pick');
+    if (downloadManager.isDownloading) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(displayText('經文下載中，完成後再匯入本機 ZIP', context))),
+      );
+      return;
+    }
+    if (updateManager.isUpdating) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(displayText('經目更新中，完成後再匯入本機 ZIP', context))),
+      );
+      return;
+    }
+
+    final existing = await MirrorStorage.localImportZipPath();
+    if (!mounted) return;
+    final action = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: Text(displayText('從本機 ZIP 匯入（debug）', dialogContext)),
+        children: [
+          if (existing != null)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(dialogContext).pop('existing'),
+              child: Text(displayText('重新匯入上次的 ZIP', dialogContext)),
+            ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(dialogContext).pop('pick'),
+            child: Text(displayText('選擇 ZIP 檔案…', dialogContext)),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(displayText('取消', dialogContext)),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+
+    var path = existing;
+    if (action == 'pick') {
+      path = await _pickAndCopyZip();
+    }
+    if (!mounted || path == null) return;
+
+    final started = await mirrorImporter.startLocal(path);
+    if (!started && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            displayText(mirrorImporter.message ?? '本機 ZIP 匯入失敗', context),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<String?> _pickAndCopyZip() async {
+    final uri = await MirrorStorage.pickZip();
+    if (!mounted || uri == null) return null;
+    setState(() => _copyingLocalZip = true);
+    try {
+      final path = await MirrorStorage.copyZipToLocal(uri);
+      if (path == null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(displayText('複製 ZIP 失敗', context))),
+        );
+      }
+      return path;
+    } on PlatformException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(displayText(error.message ?? '複製 ZIP 失敗', context)),
+          ),
+        );
+      }
+      return null;
+    } finally {
+      if (mounted) setState(() => _copyingLocalZip = false);
+    }
   }
 
   List<Widget> _buildMirrorProgress(BuildContext context) {
@@ -450,46 +745,77 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
       ),
     ];
 
+    LinearProgressIndicator bar(double? value) => LinearProgressIndicator(
+      value: value,
+      minHeight: 6,
+      borderRadius: BorderRadius.circular(4),
+    );
+    Widget detail(String text, [double? value]) => Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              displayText(text, context),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          if (value != null)
+            Text(
+              '${(value * 100).round()}%',
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+            ),
+        ],
+      ),
+    );
+
     if (active) {
-      children.add(const SizedBox(height: 4));
+      children.add(const SizedBox(height: 8));
       if (progress.phase == MirrorImportPhase.downloading) {
+        final fraction = progress.totalBytes > 0
+            ? progress.bytesFraction
+            : null;
         children.add(
           progress.totalBytes > 0
-              ? LinearProgressIndicator(value: progress.bytesFraction)
+              ? bar(fraction)
               : const LinearProgressIndicator(),
         );
-        children.add(const SizedBox(height: 4));
         children.add(
-          Text(
-            displayText(
-              progress.totalBytes > 0
-                  ? '${formatMirrorBytes(progress.receivedBytes)} / '
-                        '${formatMirrorBytes(progress.totalBytes)}'
-                        ' · 速度 ${formatDownloadSpeed(progress.speedBytesPerSecond)}'
-                  : '已下載 ${formatMirrorBytes(progress.receivedBytes)}',
-              context,
-            ),
-            style: Theme.of(context).textTheme.bodySmall,
+          detail(
+            progress.totalBytes > 0
+                ? '${formatMirrorBytes(progress.receivedBytes)} / '
+                      '${formatMirrorBytes(progress.totalBytes)}'
+                      ' · 速度 ${formatDownloadSpeed(progress.speedBytesPerSecond)}'
+                : '已下載 ${formatMirrorBytes(progress.receivedBytes)}',
+            progress.totalBytes > 0 ? fraction : null,
           ),
         );
-      } else if (progress.phase == MirrorImportPhase.extracting ||
-          progress.phase == MirrorImportPhase.indexing) {
+      } else if (progress.phase == MirrorImportPhase.extracting) {
+        final fraction = progress.totalWorks <= 0
+            ? null
+            : (progress.works / progress.totalWorks).clamp(0.0, 1.0);
+        children.add(bar(fraction));
         children.add(
-          LinearProgressIndicator(
-            value: progress.totalWorks <= 0
-                ? null
-                : (progress.works / progress.totalWorks).clamp(0.0, 1.0),
+          detail(
+            '${progress.works}/${progress.totalWorks} 部 · '
+            '${progress.juans} 卷',
+            fraction,
           ),
         );
-        children.add(const SizedBox(height: 4));
+      } else if (progress.phase == MirrorImportPhase.indexing) {
+        final fraction = progress.indexTotal <= 0
+            ? null
+            : (progress.indexDone / progress.indexTotal).clamp(0.0, 1.0);
+        children.add(bar(fraction));
         children.add(
-          Text(
-            displayText(
-              '${progress.works}/${progress.totalWorks} 部 · '
-              '${progress.juans} 卷',
-              context,
-            ),
-            style: Theme.of(context).textTheme.bodySmall,
+          detail(
+            progress.indexTotal > 0
+                ? '已建索引 ${progress.indexDone}/${progress.indexTotal} 卷'
+                : '已解壓 ${progress.works}/${progress.totalWorks} 部 · '
+                      '${progress.juans} 卷',
+            fraction,
           ),
         );
       } else {
@@ -509,26 +835,26 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
       return children;
     }
 
-    if (!pending) {
-      if (progress.totalWorks > 0) {
-        children.add(const SizedBox(height: 4));
-        children.add(
-          LinearProgressIndicator(
-            value: (progress.works / progress.totalWorks).clamp(0.0, 1.0),
+    if (progress.totalWorks > 0) {
+      children.add(const SizedBox(height: 4));
+      children.add(
+        LinearProgressIndicator(
+          value: (progress.works / progress.totalWorks).clamp(0.0, 1.0),
+        ),
+      );
+      children.add(const SizedBox(height: 4));
+      children.add(
+        Text(
+          displayText(
+            '${progress.works}/${progress.totalWorks} 部 · '
+            '${progress.juans} 卷',
+            context,
           ),
-        );
-        children.add(const SizedBox(height: 4));
-        children.add(
-          Text(
-            displayText(
-              '${progress.works}/${progress.totalWorks} 部 · '
-              '${progress.juans} 卷',
-              context,
-            ),
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-        );
-      } else if (progress.receivedBytes > 0 && progress.totalBytes > 0) {
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      );
+    } else if (progress.receivedBytes > 0) {
+      if (progress.totalBytes > 0) {
         children.add(const SizedBox(height: 4));
         children.add(LinearProgressIndicator(value: progress.bytesFraction));
         children.add(const SizedBox(height: 4));
@@ -537,6 +863,18 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
             displayText(
               '已下載 ${formatMirrorBytes(progress.receivedBytes)} / '
               '${formatMirrorBytes(progress.totalBytes)}，繼續時會從這裡續傳',
+              context,
+            ),
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        );
+      } else {
+        children.add(const SizedBox(height: 4));
+        children.add(
+          Text(
+            displayText(
+              '已下載 ${formatMirrorBytes(progress.receivedBytes)}，'
+              '繼續時會從這裡續傳',
               context,
             ),
             style: Theme.of(context).textTheme.bodySmall,
@@ -859,12 +1197,14 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
   }
 
   Future<void> _clearSearchIndexes() async {
+    AppLog.op('index.clear');
     final removed = await scriptureIndexMaintenance.clearAllIndexes();
     if (!mounted) return;
     setState(() => _indexStatus = '已刪除 $removed 卷索引（經文未動），下次搜尋或重建時補回');
   }
 
   Future<void> _rebuildSearchIndexes() async {
+    AppLog.op('index.rebuild');
     setState(() {
       _indexRebuilding = true;
       _indexStatus = '正在重建索引…';

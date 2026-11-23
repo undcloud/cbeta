@@ -676,7 +676,9 @@ void main() {
     addTearDown(session.dispose);
     await session.prepare();
     session.start();
-    await _waitFor(() => session.finished);
+    // 只看 finished 會在結果回填前就通過（平行跑測試時尤其明顯），
+    // 必須同时等 scanning 結束，與同檔其他 session 測試一致。
+    await _waitFor(() => session.finished && !session.scanning);
     expect(session.current.results, hasLength(24));
     expect(session.current.termHits, 24);
 

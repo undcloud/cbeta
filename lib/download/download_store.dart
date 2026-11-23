@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../common/app_log.dart';
 import 'download_models.dart';
 
 class DownloadStore {
@@ -61,18 +62,72 @@ class DownloadStore {
     if (await file.exists()) await file.delete();
   }
 
-  Future<void> saveVersions(Map<String, LocalVersion> versions) async {
-    final json = jsonEncode(
-      versions.map((key, value) => MapEntry(key, value.toJson())),
-    );
+  Future<void> saveVersions(Map<String, LocalVersion> versions) =>
+      AppLog.traced('store.saveVersions', () => _saveVersionsImpl(versions));
+
+  Future<void> _saveVersionsImpl(Map<String, LocalVersion> versions) async {
     if (kIsWeb) {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_webVersionsKey, json);
+      await prefs.setString(
+        _webVersionsKey,
+        jsonEncode(versions.map((key, value) => MapEntry(key, value.toJson()))),
+      );
       return;
     }
     final dir = await _storeDirectory();
-    final file = File('${dir.path}${Platform.pathSeparator}versions.json');
-    await file.writeAsString(json, flush: true);
+    // 兩萬多條記錄一次 jsonEncode 會同時存活「巢狀 Map 副本 + 整份字串」十餘
+    // MB，导入期间每几十部重演一次，debug VM 的堆高水位就被一路推高且不归还；
+    // 逐條編碼、湊滿緩衝區才落盤，讓峰值與記錄數無關。
+    await _writeJson('${dir.path}${Platform.pathSeparator}versions.json', (
+      out,
+    ) {
+      out.write('{');
+      var first = true;
+      for (final entry in versions.entries) {
+        if (!first) out.write(',');
+        first = false;
+        out.write('${_jsonString(entry.key)}:${_versionJson(entry.value)}');
+      }
+      out.write('}');
+    });
+  }
+
+  String _versionJson(LocalVersion version) {
+    final release = version.release;
+    final buffer = StringBuffer('{')
+      ..write('"work":${_jsonString(version.work)}')
+      ..write(',"juan":${_jsonString(version.juan)}')
+      ..write(',"ver":${_jsonString(version.ver)}');
+    if (release != null && release.isNotEmpty) {
+      buffer.write(',"release":${_jsonString(release)}');
+    }
+    buffer
+      ..write(',"savedAt":${_jsonString(version.savedAt.toIso8601String())}')
+      ..write('}');
+    return buffer.toString();
+  }
+
+  /// 先寫同目錄的暫存檔再 rename：中途被殺掉時舊檔仍完整可讀。
+  Future<void> _writeJson(
+    String path,
+    void Function(_ChunkedJsonWriter out) write,
+  ) => AppLog.traced('store.writeJson', () => _writeJsonImpl(path, write));
+
+  Future<void> _writeJsonImpl(
+    String path,
+    void Function(_ChunkedJsonWriter out) write,
+  ) async {
+    final temp = File('$path.tmp');
+    final sink = temp.openWrite();
+    final out = _ChunkedJsonWriter(sink);
+    try {
+      write(out);
+      out.flush();
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    await temp.rename(path);
   }
 
   Future<Map<String, LocalVersion>> loadVersions() async {
@@ -100,16 +155,31 @@ class DownloadStore {
   }
 
   /// 各作品在壓縮檔中的真實卷號。經目標題只給卷數，不能當作下載依據。
-  Future<void> saveWorkJuans(Map<String, List<String>> workJuans) async {
-    final json = jsonEncode(workJuans);
+  Future<void> saveWorkJuans(Map<String, List<String>> workJuans) =>
+      AppLog.traced('store.saveWorkJuans', () => _saveWorkJuansImpl(workJuans));
+
+  Future<void> _saveWorkJuansImpl(Map<String, List<String>> workJuans) async {
     if (kIsWeb) {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_webWorkJuansKey, json);
+      await prefs.setString(_webWorkJuansKey, jsonEncode(workJuans));
       return;
     }
     final dir = await _storeDirectory();
-    final file = File('${dir.path}${Platform.pathSeparator}work_juans.json');
-    await file.writeAsString(json, flush: true);
+    await _writeJson('${dir.path}${Platform.pathSeparator}work_juans.json', (
+      out,
+    ) {
+      out.write('{');
+      var first = true;
+      for (final entry in workJuans.entries) {
+        if (!first) out.write(',');
+        first = false;
+        out.write(
+          '${_jsonString(entry.key)}:'
+          '[${entry.value.map(_jsonString).join(',')}]',
+        );
+      }
+      out.write('}');
+    });
   }
 
   Future<Map<String, List<String>>> loadWorkJuans() async {
@@ -171,6 +241,38 @@ class DownloadStore {
     } catch (_) {
       return {};
     }
+  }
+}
+
+/// 只有引號、反斜線與控制字元需要跳脫；其餘字串 `"..."` 與 `jsonEncode`
+/// 結果相同，不必為每個欄位新建一個 JsonEncoder。
+final _jsonEscapes = RegExp(r'["\\\x00-\x1F]');
+
+String _jsonString(String value) =>
+    _jsonEscapes.hasMatch(value) ? jsonEncode(value) : '"$value"';
+
+/// IOSink 每次 `write` 都會排一次非同步寫入工作：22150 條記錄逐條寫入時，
+/// `close` 要等 160 ms 以上（手機上接近 5 s）。湊滿 64 KB 再交出去只需十幾次。
+class _ChunkedJsonWriter {
+  _ChunkedJsonWriter(this._sink);
+
+  static const _chunkChars = 64 * 1024;
+
+  final IOSink _sink;
+  final StringBuffer _buffer = StringBuffer();
+  int _length = 0;
+
+  void write(String value) {
+    if (_length >= _chunkChars) flush();
+    _buffer.write(value);
+    _length += value.length;
+  }
+
+  void flush() {
+    if (_length == 0) return;
+    _sink.write(_buffer.toString());
+    _buffer.clear();
+    _length = 0;
   }
 }
 

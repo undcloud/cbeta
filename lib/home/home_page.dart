@@ -16,6 +16,7 @@ import '../search/goto.dart';
 import '../search/history.dart';
 import '../search/offline_preference.dart';
 import '../common/app_lifecycle.dart';
+import '../common/app_log.dart';
 import '../common/cbeta_http_client.dart';
 import '../download/catalog_cache.dart';
 import '../download/download_status_ui.dart';
@@ -76,6 +77,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   int totalTermHits = 0;
   int totalHitVolumes = 0;
   int requestToken = 0;
+
+  void _searchLog(String message) {
+    if (kDebugMode) debugPrint('SEARCH_DIAG $message');
+  }
 
   /// 分組結果的快取。分組本身是 O(命中數) 的列表重建,不該在每次
   /// 全頁重建時重跑;簽名同時捕捉順序與每組命中數,因此就地排序
@@ -478,6 +483,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   Future<void> _promptForAppUpdate({bool fromAutoPrompt = false}) async {
+    if (!fromAutoPrompt) AppLog.op('update.prompt');
     final info = _availableUpdate;
     if (info == null || _isUpdating || !mounted) return;
     final notes = releaseNotesForDisplay(info.releaseNotes);
@@ -554,6 +560,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
   Future<void> _performAppUpdate(AppUpdateInfo info) async {
     if (_isUpdating || !mounted) return;
+    AppLog.op('update.download');
 
     // 若先前已下載同一版本，直接沿用，避免重複下載。
     // 使用者主動下載更新後，恢復啟動時自動提示新版本。
@@ -730,6 +737,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   void _onDisplaySettingsChanged() {
+    AppLog.op('settings.display');
     if (mounted) setState(() {});
   }
 
@@ -765,6 +773,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   void _revealMoreKeywordGroups() {
+    AppLog.op('search.more');
     if (keywordVisibleGroups >= _keywordTotalGroups) return;
     setState(() => keywordVisibleGroups += resultSectionPageSize);
   }
@@ -792,11 +801,27 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     await _executeSearch(raw, selection.query);
   }
 
-  Future<void> _executeSearch(String rawInput, String? selectedQuery) async {
+  Future<void> _executeSearch(String rawInput, String? selectedQuery) =>
+      AppLog.traced(
+        'home.search',
+        () => _executeSearchImpl(rawInput, selectedQuery),
+      );
+
+  Future<void> _executeSearchImpl(
+    String rawInput,
+    String? selectedQuery,
+  ) async {
     // 輸入沒變就再點一次搜尋：全文、經目、字典三條管線會全部重跑，畫面上的結果
     // 先被清空、字典還要重解析整本，看起來就是卡好幾秒。這種點擊當沒發生過。
     if (rawInput.isNotEmpty && rawInput == _lastSubmittedRawInput) return;
+    AppLog.op(
+      'search',
+      note: '${offlineMode ? 'off' : 'net'}${aiMode ? ' ai' : ''}',
+    );
     final token = ++requestToken;
+    _searchLog(
+      'submit raw="$rawInput" offline=$offlineMode ai=$aiMode token=$token',
+    );
     final navigator = Navigator.of(context);
     final messenger = ScaffoldMessenger.of(context);
     FocusScope.of(context).unfocus();
@@ -876,6 +901,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       }
       query = await resolveSearchQuery(rawInput, selections: selections);
     }
+    _searchLog(
+      'resolved query="$query" source=${selectedQuery == null ? 'auto' : 'selected'}',
+    );
     if (query.isEmpty) return;
     if (!mounted || token != requestToken) return;
 
@@ -921,6 +949,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     // 聯網模式不跑本地掃描，也就沒有會話可重用。
     final reuseOfflineScan =
         offlineMode && offlineSearchSession?.query == query;
+    _searchLog(
+      'keyword start query="$query" offline=$offlineMode '
+      'reuse=$reuseOfflineScan token=$token',
+    );
     if (!reuseOfflineScan) _stopOfflineScan();
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
@@ -979,7 +1011,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
   Future<bool> _hasLocalVolumes() async {
     try {
-      return (await scriptureVolumeStore.listRefs()).isNotEmpty;
+      final refs = await scriptureVolumeStore.listRefs();
+      _searchLog('local refs=${refs.length}');
+      return refs.isNotEmpty;
     } catch (_) {
       // 本地清單讀不到只影響能不能提示離線替代方案，不能拖累線上搜尋。
       return false;
@@ -997,6 +1031,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   Future<void> _loadKeywordResults(String query, int token) async {
+    _searchLog('keyword load query="$query" offline=$offlineMode');
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
     try {
@@ -1006,6 +1041,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       if (offlineMode) {
         // 離線模式不發任何正文請求；一卷都沒有時直接引導下載或切回聯網。
         final hasLocal = await _hasLocalVolumes();
+        _searchLog('offline hasLocalVolumes=$hasLocal');
         if (!mounted || token != requestToken) return;
         if (!hasLocal) {
           setState(() {
@@ -1030,6 +1066,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         // 索引版本落後時，舊索引的正規化規則可能與目前程式不同；先等背景
         // 重建完成再掃，期間只顯示進度，不拿過期索引回答。
         final indexUpdate = _indexUpdate;
+        _searchLog(
+          'offline index needsUpdate=${indexUpdate.needsUpdate} '
+          'active=${indexUpdate.isActive}',
+        );
         if (indexUpdate.needsUpdate) {
           await indexUpdate.startIfNeeded();
           if (!mounted || token != requestToken) return;
@@ -1064,6 +1104,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       }
 
       final cached = FullTextSearchCache.get(query, offline: false);
+      _searchLog('online cache=${cached == null ? 0 : cached.results.length}');
       if (cached != null && mounted && token == requestToken) {
         // 同一個字再查一次時先用上次的線上結果頂住畫面,回覆後再整批取代;
         // 高频單字的 API 要等數秒,不該讓使用者對著轉圈發呆。
@@ -1083,6 +1124,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       }
       _scheduleServerSlowHint(token);
       final batch = await _searchAllInOne(query, start: 0);
+      _searchLog(
+        'online response results=${batch.results.length} '
+        'totalFound=${batch.totalFound} termHits=${batch.totalTermHits} '
+        'hasMore=${batch.hasMore}',
+      );
       _serverSlowTimer?.cancel();
       _serverSlowTimer = null;
       if (!mounted || token != requestToken) return;
@@ -1116,6 +1162,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _serverSlowTimer = null;
       if (!mounted || token != requestToken) return;
       if (isRequestTimeout(error)) {
+        _searchLog('keyword timeout after ${keywordSearchTimeout.inSeconds}s');
         // 伺服器只是慢,不代表沒有網路。聯網模式不自動切本地，只提示可手動切換。
         final hasLocal = await _hasLocalVolumes();
         if (!mounted || token != requestToken) return;
@@ -1128,6 +1175,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         return;
       }
       if (isNetworkFailure(error)) {
+        _searchLog('keyword network failure: $error');
         // 連線失敗不自動掃本地：聯網模式的結果必須來自伺服器，由使用者決定
         // 是否切換離線模式。
         final hasLocal = await _hasLocalVolumes();
@@ -1149,8 +1197,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         });
         return;
       }
+      _searchLog('keyword error: $error');
       setState(() => keywordSearchError = '全文搜尋失敗：$error');
     } finally {
+      _searchLog(
+        'keyword finally results=${results.length} '
+        'catalog=${catalogSearchResults.length} pending=$isKeywordSearchPending '
+        'loading=$isLoading error=${keywordSearchError ?? ''}',
+      );
       if (mounted && token == requestToken) {
         setState(() {
           isKeywordSearchPending = false;
@@ -1167,18 +1221,29 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   Future<void> _loadCatalogSearchResults(String query, int token) async {
+    final watch = Stopwatch()..start();
+    _searchLog('catalog start query="$query"');
     try {
       // 經目分區完全離線回答：先用內建全量目錄的書名／編號查，查不到再看本地
       // 已儲存經卷的經名。伺服器的 toc 端點不吃 rows/start，常見字彙要回傳
       // 上千筆、七十秒左右，而且它是按朝代／譯者等元数据匹配，跟書名查詢
       // 不是同一件事（作譯者与年代在「選擇佛經」側欄有各自分頁）。
       var matches = await searchLocalCatalog(query);
+      _searchLog(
+        'catalog local matches=${matches.length} '
+        'elapsed=${watch.elapsedMilliseconds}ms',
+      );
       if (matches.isEmpty) {
+        _searchLog('catalog offline fallback start');
         matches = await searchOfflineCatalog(
           query,
           // 這一圈要在主 isolate 上逐卷解析 HTML：使用者已經換了搜尋或離開頁面，
           // 就別再往下讀了，否則畫面換走了主執行緒還被排著。
           shouldAbort: () => !mounted || token != requestToken,
+        );
+        _searchLog(
+          'catalog offline fallback matches=${matches.length} '
+          'elapsed=${watch.elapsedMilliseconds}ms',
         );
       }
       if (!mounted || token != requestToken) return;
@@ -1192,6 +1257,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         _updateCombinedSearchError();
       });
     } finally {
+      _searchLog(
+        'catalog finally results=${catalogSearchResults.length} '
+        'loading=$isLoading elapsed=${watch.elapsedMilliseconds}ms',
+      );
       // 本地查不到也要清掉 pending：部分失敗的警告與 isLoading 都要等兩個
       // pending 都結束後才會更新，卡在 true 會讓全文逾時完全不被顯示。
       if (mounted && token == requestToken) {
@@ -1208,8 +1277,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   Future<void> _loadDictionarySearchResults(String query, int token) async {
+    final watch = Stopwatch()..start();
+    _searchLog('dictionary start query="$query"');
     try {
       await _fodictBaseDirTask;
+      _searchLog(
+        'dictionary baseDir ready=${_fodictBaseDir != null} '
+        'elapsed=${watch.elapsedMilliseconds}ms',
+      );
       if (!mounted || token != requestToken) return;
       final baseDir = _fodictBaseDir ?? '';
       final variants = <String>[];
@@ -1246,6 +1321,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         dictionarySearchError = '字典搜尋失敗：$error';
         isDictionarySearchPending = false;
       });
+    } finally {
+      _searchLog(
+        'dictionary finally results=${dictionarySearchResults.length} '
+        'pending=$isDictionarySearchPending '
+        'error=${dictionarySearchError ?? ''} '
+        'elapsed=${watch.elapsedMilliseconds}ms',
+      );
     }
   }
 
@@ -1262,6 +1344,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     offlineSearchSession = session;
     session.progress.addListener(_onOfflineScanProgress);
     await session.prepare();
+    _searchLog(
+      'offline session prepared volumes=${session.totalVolumes} '
+      'scanned=${session.scannedVolumes}',
+    );
     // 等待期間線上可能已经回来并停掉了这一轮扫描，别再发布旧会话的进度。
     if (!mounted ||
         token != requestToken ||
@@ -1270,6 +1356,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
     // 先掃一塊讓首屏就有結果,其餘由會話自行連續推進,不再依賴捲動觸發。
     await session.scanChunk();
+    _searchLog(
+      'offline first chunk results=${session.current.results.length} '
+      'hits=${session.current.termHits} '
+      'scanned=${session.scannedVolumes}/${session.totalVolumes}',
+    );
     if (!mounted ||
         token != requestToken ||
         !identical(offlineSearchSession, session)) {
@@ -1316,12 +1407,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   ///
   /// 真正的重跑交給 `_onOfflineModeChanged`，切回聯網時才會重新請求伺服器。
   void _toggleOfflineMode() {
+    AppLog.op('offline.toggle', note: offlineMode ? 'to.net' : 'to.off');
     unawaited(setOfflineMode(!offlineMode));
   }
 
   void _switchToOfflineMode() => unawaited(setOfflineMode(true));
 
   void _retryKeywordSearch() {
+    AppLog.op('search.retry');
     if (submittedQuery.isEmpty) return;
     final token = ++requestToken;
     _serverSlowTimer?.cancel();
@@ -1339,6 +1432,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   /// 第一階段只掃出（作品, 卷, 行號）；點開一部經時用 HTML 再比對一次，
   /// 摘要與 `sourceOffset` 都取自帶標點的原文。
   void _expandOfflineHits(ScriptureSearchResult result) {
+    AppLog.op('offline.expand');
     final session = offlineSearchSession;
     final work = result.workId;
     if (session == null || work.isEmpty || result.pendingHits.isEmpty) return;
@@ -1387,6 +1481,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
   void _publishOfflineScan(OfflineScanProgress progress) {
     if (!mounted || offlineSearchSession == null) return;
+    _searchLog(
+      'offline publish results=${progress.results.length} '
+      'hits=${progress.termHits} scanned=${progress.scannedVolumes}/'
+      '${progress.totalVolumes} finished=${progress.finished}',
+    );
     // 被上一頁（例如閱讀器）蓋住時先留住進度,轉場結束再一次更新;
     // 否則掃描會在路由動畫期間不斷重建底下的整串結果卡,點擊最後一卷就會卡死。
     if (!(_ownRoute?.isCurrent ?? true)) {
@@ -1470,6 +1569,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   Future<void> _openGotoSearch(String input, int token) async {
+    AppLog.op('goto');
     setState(() {
       submittedQuery = input;
       results = const [];
@@ -1495,6 +1595,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   Future<void> _openCatalogSearchResult(Map<String, dynamic> result) async {
+    AppLog.op('catalog.open');
     try {
       final passage = await resolveCatalogWorkPassage(result);
       if (!mounted) return;
@@ -1735,12 +1836,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   Future<void> _openWorkPicker() async {
+    AppLog.op('workpick');
     final passage = await showWorkPicker(context);
     if (passage == null || !mounted) return;
     await _openPassage(passage);
   }
 
   Future<void> _openPassage(ScripturePassage passage) async {
+    AppLog.op('read.open');
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => ScriptureReaderPage(
@@ -1758,6 +1861,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _openPassage(bookmark.toPassage());
 
   Future<void> _clearHomeList(String key) async {
+    AppLog.op('clear.list');
     try {
       final preferences = await SharedPreferences.getInstance();
       await preferences.remove(key);
@@ -1795,6 +1899,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       ),
     );
     if (confirmed != true || !mounted) return;
+    AppLog.op('clear.recent');
     try {
       final preferences = await SharedPreferences.getInstance();
       final removed = await preferences.remove(readingHistoryKey);
@@ -1875,7 +1980,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       padding: const EdgeInsets.symmetric(vertical: 32),
       child: Center(
         child: TextButton.icon(
-          onPressed: () => showFeedbackDialog(context),
+          onPressed: () {
+            AppLog.op('feedback');
+            showFeedbackDialog(context);
+          },
           icon: Icon(
             Icons.feedback_outlined,
             color: theme.colorScheme.primary,
@@ -1940,6 +2048,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
 
     if (isLoading && !connectionFailurePrompt && !offlineVolumesMissing) {
+      _searchLog(
+        'render spinner pendingKeyword=$isKeywordSearchPending '
+        'pendingCatalog=$isCatalogSearchPending',
+      );
       return const [
         SliverFillRemaining(
           hasScrollBody: false,
@@ -1949,6 +2061,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
 
     if (errorMessage != null && !connectionFailurePrompt) {
+      _searchLog('render error "$errorMessage"');
       return [
         SliverToBoxAdapter(
           child: Padding(
@@ -1959,7 +2072,17 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       ];
     }
 
+    _searchLog(
+      'render sections catalog=${catalogSearchResults.length} '
+      'dictionary=${dictionarySearchResults.length} '
+      'keyword=${results.length} '
+      'pendingCatalog=$isCatalogSearchPending '
+      'pendingDictionary=$isDictionarySearchPending '
+      'pendingKeyword=$isKeywordSearchPending',
+    );
+
     final partialWarning = _partialSearchWarning();
+    _searchLog('building catalog section');
     final slivers = <Widget>[
       SliverPadding(
         padding: const EdgeInsets.fromLTRB(24, 4, 24, 0),
@@ -2009,11 +2132,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     ];
 
     // 字典分区：使用 sticky header
+    _searchLog('building dictionary section');
     slivers.addAll(_buildDictionarySectionSlivers(context));
 
     // 关键词分区：使用 sticky header
+    _searchLog('building keyword section');
     slivers.addAll(_buildKeywordSectionSlivers(context));
 
+    _searchLog('sections built count=${slivers.length}');
     return slivers;
   }
 

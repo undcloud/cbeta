@@ -74,6 +74,7 @@ class DownloadForegroundService : Service() {
         val text = intent.getStringExtra(EXTRA_TEXT) ?: ""
         val max = (intent.getIntExtra(EXTRA_MAX, 1)).coerceAtLeast(1)
         val progress = intent.getIntExtra(EXTRA_PROGRESS, 0).coerceIn(0, max)
+        val percent = (progress * 100 / max).coerceIn(0, 100)
         val contentIntent = PendingIntent.getActivity(
             this,
             0,
@@ -85,12 +86,16 @@ class DownloadForegroundService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setColor(0xFF43A047.toInt())
             .setContentTitle(title)
             .setContentText(text)
+            .setSubText("$percent%")
             .setProgress(max, progress, false)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setOngoing(ongoing)
+            .setShowWhen(false)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(contentIntent)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setPriority(NotificationCompat.PRIORITY_LOW)

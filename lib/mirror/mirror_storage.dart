@@ -107,4 +107,62 @@ class MirrorStorage {
       return false;
     }
   }
+
+  /// debug 專用：把 `files/logs` 下的日誌分成兩個公有檔案：
+  /// 簡潔的 `Download/xuefo_logs/xuefo_memory_log.txt`（memory.log CSV 表）
+  /// 與詳細的 `Download/xuefo_logs/xuefo_debug_log.txt`（app.log 與崩潰記錄），
+  /// 回傳兩者路徑；失敗時拋出 [PlatformException]。
+  static Future<String?> exportDebugLogToDownloads() async {
+    if (!kDebugMode || !_android) return null;
+    try {
+      return await _channel.invokeMethod<String>('exportDebugLogToDownloads');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      debugPrint('匯出日誌到公有 Download 失敗: ${error.message}');
+      rethrow;
+    }
+  }
+
+  /// debug 專用：開啟系統檔案選擇器挑選全量 ZIP，回傳 content URI。
+  static Future<String?> pickZip() async {
+    if (!_android) return null;
+    try {
+      return await _channel.invokeMethod<String>('pickZip');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      debugPrint('選擇本機 ZIP 失敗: ${error.message}');
+      return null;
+    }
+  }
+
+  /// debug 專用：把選取的 ZIP 複製到私有暫存目錄，回傳可直接讀取的路徑。
+  ///
+  /// 原生端失敗（例如空間不足）時拋出 [PlatformException]，由呼叫端顯示原因。
+  static Future<String?> copyZipToLocal(String uri) async {
+    if (!_android) return null;
+    try {
+      return await _channel.invokeMethod<String>('copyZipToLocal', {
+        'uri': uri,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      debugPrint('複製本機 ZIP 失敗: ${error.message}');
+      rethrow;
+    }
+  }
+
+  /// debug 專用：上次複製的本機 ZIP 是否還在。
+  static Future<String?> localImportZipPath() async {
+    if (!_android) return null;
+    try {
+      return await _channel.invokeMethod<String>('localImportZipPath');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 }

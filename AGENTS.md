@@ -57,6 +57,15 @@ flutter build apk --release --split-per-abi
 ## 程式碼慣例
 
 - 優先把新功能放進對應的 `lib/` 子目錄，不要繼續膨脹 `lib/main.dart`。
+- 模組入口用 `AppLog.traced('模組.動作', () => impl(...))` 包住（把原實作改名為
+  `xxxImpl`，參數列照抄，body 不用重新縮排）；async 用 `traced`，同步用
+  `tracedSync`。release 模式直接執行原函數，統計以 `event=call` 列寫進
+  memory.log，格式見 `docs/debug_logs.md` 第四節。
+  每個入口都要在 `AppLog.callCodes` 補一個**固定短編號**（往後追加，不复用不改序），
+  並同步那张模組編號表；漏補的會被 `test/app_log_trace_test.dart` 掃字面量的
+  測試擋下來（日誌退回寫完整名字，只是很佔 context）。
+  只在主 isolate 內的呼叫會進表；worker isolate 內部量到的是整程 RSS，
+  由包住它的那次主 isolate 呼叫代記。
 - 保留既有 SharedPreferences key 與資料格式。
 - 不要引入無限閃爍動畫；widget 測試的 `pumpAndSettle` 會卡住。
 - 測試中的大量資產載入使用 `rootBundle.load`，避免 `loadString` 在 fake async 下卡住。

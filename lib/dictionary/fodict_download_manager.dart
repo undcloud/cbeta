@@ -89,7 +89,7 @@ class FodictDownloadManager extends ChangeNotifier {
   String? _error;
   bool _pauseRequested = false;
   http.Client? _client;
-  DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
+  int _lastNotifiedBytes = 0;
 
   List<FodictDownloadTask> get queue => List.unmodifiable(_queue);
   FodictDownloadStatus get status => _status;
@@ -310,6 +310,7 @@ class FodictDownloadManager extends ChangeNotifier {
       _receivedBytes = 0;
       _totalBytes = task.zipSize;
       _sessionBytes = 0;
+      _lastNotifiedBytes = 0;
       _speedSamples.clear();
       _error = null;
       notifyListeners();
@@ -380,6 +381,7 @@ class FodictDownloadManager extends ChangeNotifier {
     final zip = File(_zipPath(task));
     if (await zip.exists() && await zip.length() > 0) {
       _receivedBytes = await zip.length();
+      _lastNotifiedBytes = _receivedBytes;
       if (_totalBytes <= 0) _totalBytes = _receivedBytes;
       notifyListeners();
       return;
@@ -512,8 +514,17 @@ class FodictDownloadManager extends ChangeNotifier {
         _speedSamples.first.time.isBefore(cutoff)) {
       _speedSamples.removeAt(0);
     }
-    if (now.difference(_lastNotify) >= const Duration(milliseconds: 500)) {
-      _lastNotify = now;
+    // 面板按工作量刷新：每完成 1%（夾在 1–8MB 之間）通知一次，
+    // 不再每個 chunk/每 500ms 重繪面板。
+    final percentStep = _totalBytes ~/ 100;
+    final step = percentStep < (1 << 20)
+        ? (1 << 20)
+        : percentStep > (8 << 20)
+        ? (8 << 20)
+        : percentStep;
+    if (_receivedBytes - _lastNotifiedBytes >= step ||
+        (_totalBytes > 0 && _receivedBytes >= _totalBytes)) {
+      _lastNotifiedBytes = _receivedBytes;
       notifyListeners();
     }
   }

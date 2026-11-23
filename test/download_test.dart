@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -255,6 +256,86 @@ void main() {
       expect(loaded['D8679'], ['4']);
       expect(loaded['B0088'], ['55', '56', '57']);
     });
+
+    test('streamed version file matches the encoded record shape', () async {
+      final store = DownloadStore(directoryProvider: () async => tempDir);
+      final versions = {
+        'T0001:1': LocalVersion(
+          work: 'T0001',
+          juan: '1',
+          ver: '2026.R2',
+          release: '2026.R2',
+          savedAt: DateTime.utc(2026, 1, 15, 8, 30),
+        ),
+        'T000"2:2': LocalVersion(
+          work: 'T000"2',
+          juan: '2',
+          ver: '菩薩',
+          savedAt: DateTime.utc(2026, 2, 1),
+        ),
+      };
+      await store.saveVersions(versions);
+
+      final raw = await File(
+        '${tempDir.path}${Platform.pathSeparator}cbeta_downloads'
+        '${Platform.pathSeparator}versions.json',
+      ).readAsString();
+      expect(raw, isNot(contains('\n')));
+      expect(jsonDecode(raw), {
+        'T0001:1': {
+          'work': 'T0001',
+          'juan': '1',
+          'ver': '2026.R2',
+          'release': '2026.R2',
+          'savedAt': '2026-01-15T08:30:00.000Z',
+        },
+        'T000"2:2': {
+          'work': 'T000"2',
+          'juan': '2',
+          'ver': '菩薩',
+          'savedAt': '2026-02-01T00:00:00.000Z',
+        },
+      });
+
+      final loaded = await store.loadVersions();
+      expect(loaded['T000"2:2']?.ver, '菩薩');
+      expect(loaded['T0001:1']?.release, '2026.R2');
+    });
+
+    test(
+      'bulk versions are written identically across buffer flushes',
+      () async {
+        final store = DownloadStore(directoryProvider: () async => tempDir);
+        final versions = <String, LocalVersion>{};
+        for (var i = 0; i < 4000; i++) {
+          final work = 'T${(i % 5000).toString().padLeft(5, '0')}';
+          versions['$work:${i % 80}'] = LocalVersion(
+            work: work,
+            juan: '${i % 80}',
+            ver: '2026.R${i % 4}',
+            release: i.isEven ? '2026.R${i % 4}' : null,
+            savedAt: DateTime.utc(2026, 1 + (i % 9), 15, 8, 30),
+          );
+        }
+        await store.saveVersions(versions);
+
+        final raw = await File(
+          '${tempDir.path}${Platform.pathSeparator}cbeta_downloads'
+          '${Platform.pathSeparator}versions.json',
+        ).readAsString();
+        expect(
+          raw,
+          jsonEncode(
+            versions.map((key, value) => MapEntry(key, value.toJson())),
+          ),
+        );
+
+        final loaded = await store.loadVersions();
+        expect(loaded, hasLength(4000));
+        expect(loaded['T03999:79']?.release, isNull);
+        expect(loaded['T03998:78']?.release, '2026.R2');
+      },
+    );
 
     test('clears queue and versions', () async {
       final store = DownloadStore(directoryProvider: () async => tempDir);

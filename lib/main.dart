@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'common/app_log.dart';
 import 'common/app_nav.dart';
 import 'common/dila_http_client.dart';
 import 'dictionary/fodict_download_manager.dart';
@@ -14,6 +17,7 @@ import 'download/download_status_ui.dart';
 import 'download/update_manager.dart';
 import 'home/home_page.dart';
 import 'mirror/mirror_importer.dart';
+import 'mirror/mirror_storage.dart';
 import 'scripture/index_update_notification.dart';
 import 'scripture/index_update_service.dart';
 import 'search/conversion.dart';
@@ -54,6 +58,28 @@ export 'work_picker/work_picker_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AppLog.initialize();
+  AppLog.installDebugPrintCapture();
+  ui.PlatformDispatcher.instance.onError = (error, stack) {
+    AppLog.error('[uncaught]', error, stack);
+    return false;
+  };
+  if (kDebugMode) {
+    // 建置/佈局例外會走 FlutterError，不經過 SEARCH_DIAG；這裡補一行統一前綴，
+    // 讓 adb logcat 只需過濾一個標記就能同時看到搜尋狀態與框架錯誤。
+    FlutterError.onError = (details) {
+      AppLog.error(
+        '[flutter-error] ${details.exceptionAsString()}',
+        details.exception,
+        details.stack,
+      );
+      debugPrint('SEARCH_DIAG flutter-error ${details.exceptionAsString()}');
+      FlutterError.presentError(details);
+    };
+  }
+  AppLog.info(
+    '[app] main start ${AppLog.memory()} log=${AppLog.filePath ?? 'unavailable'}',
+  );
   await installDilaTrust();
   await SimplifiedTraditionalConverter.load();
   await scriptureDisplaySettings.load();
@@ -76,9 +102,28 @@ Future<void> main() async {
   downloadNotifications
     ..initialize()
     ..onOpenDownloadManager = _openDownloadManagerFromNotification;
+  AppLog.info('[app] services initialized ${AppLog.memory()}');
   runApp(const CbetaSearchApp());
+  if (kDebugMode) {
+    // 啟動後自動匯出一次：若上一輪在解壓時被殺，這次啟動已把崩潰的
+    // memory.log 輪替成 .1，匯出後不必手動點按鈕也能直接 adb pull。
+    unawaited(
+      Future<void>.delayed(const Duration(seconds: 2), autoExportDebugLogs),
+    );
+  }
   unawaited(_consumePendingDownloadManagerRequest());
   unawaited(_startBackgroundIndexUpdate());
+}
+
+/// debug 專用：把日誌自動寫到公有 `Download/xuefo_logs/`；失敗不影響 App。
+Future<void> autoExportDebugLogs() async {
+  if (!kDebugMode) return;
+  try {
+    final saved = await MirrorStorage.exportDebugLogToDownloads();
+    if (saved != null) AppLog.info('[app] logs auto-exported: $saved');
+  } catch (error) {
+    AppLog.info('[app] logs auto-export failed: $error');
+  }
 }
 
 /// APP 升級後若索引版本落後，等第一幀畫完再在背景重建，避免拖慢啟動。
@@ -153,6 +198,17 @@ class _CbetaSearchAppState extends State<CbetaSearchApp>
       WidgetsBinding.instance.platformDispatcher.platformBrightness ==
           Brightness.dark,
     );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      AppLog.op('app.pause');
+      // 退到背景時刷新公有日誌，讓 memory.log 的操作軌跡可直接 adb pull。
+      unawaited(autoExportDebugLogs());
+    } else if (state == AppLifecycleState.resumed) {
+      AppLog.op('app.resume');
+    }
   }
 
   @override

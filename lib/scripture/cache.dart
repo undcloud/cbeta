@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../cbeta_api_headers.dart';
+import '../common/app_log.dart';
 import '../common/cbeta_http_client.dart';
 import 'sidx_store.dart';
 
@@ -94,7 +95,10 @@ class ScriptureVolumeStore {
     return directory;
   }
 
-  Future<CachedScriptureVolume?> read(String work, String juan) async {
+  Future<CachedScriptureVolume?> read(String work, String juan) =>
+      AppLog.traced('cache.read', () => _readImpl(work, juan));
+
+  Future<CachedScriptureVolume?> _readImpl(String work, String juan) async {
     final fileKey = _validateKey(work, juan);
     final String? stored;
     if (kIsWeb) {
@@ -117,6 +121,10 @@ class ScriptureVolumeStore {
     }
     return volume;
   }
+
+  /// 經卷實際落盤目錄；鏡像匯入的背景 worker 拿到路徑後自己寫檔，
+  /// 不必把整卷 HTML 傳回主 isolate。
+  Future<String> directoryPath() async => (await _cacheDirectory()).path;
 
   /// 經卷檔案的预期路徑（不保證存在）。背景索引工作只需要字串路徑，
   /// 不該為了找一卷的檔案而把整個目錄列一遍。
@@ -189,7 +197,10 @@ class ScriptureVolumeStore {
 
   /// 寫入經卷並回傳檔案路徑（網頁版回傳空字串）；下載流程用它把索引工作
   /// 直接交給背景建置佇列，不必再推一次路徑。
-  Future<String> write(CachedScriptureVolume volume) async {
+  Future<String> write(CachedScriptureVolume volume) =>
+      AppLog.traced('cache.write', () => _writeImpl(volume));
+
+  Future<String> _writeImpl(CachedScriptureVolume volume) async {
     final fileKey = _validateKey(volume.work, volume.juan);
     final stored = jsonEncode(volume.toJson());
     if (kIsWeb) {
@@ -217,7 +228,10 @@ class ScriptureVolumeStore {
     return file.path;
   }
 
-  Future<List<CachedScriptureVolume>> list() async {
+  Future<List<CachedScriptureVolume>> list() =>
+      AppLog.traced('cache.list', _listImpl);
+
+  Future<List<CachedScriptureVolume>> _listImpl() async {
     if (kIsWeb) {
       final preferences = await SharedPreferences.getInstance();
       final volumes = <CachedScriptureVolume>[];
@@ -291,6 +305,18 @@ Future<void> bumpVolumesGeneration(Directory directory) async {
     ).writeAsBytes(const <int>[1], mode: FileMode.append, flush: true);
   } catch (_) {
     // 世代檔寫不了只會讓下次掃描多做一點 stat，不影響正確性。
+  }
+}
+
+/// 背景 worker 用：整批經卷已寫完再推進一次世代即可，
+/// 省掉每卷一次 fsync。
+void bumpVolumesGenerationSync(Directory directory) {
+  try {
+    File(
+      _volumesGenerationFilePath(directory),
+    ).writeAsBytesSync(const <int>[1], mode: FileMode.append);
+  } catch (_) {
+    // 同上：世代寫不進去不影響正確性。
   }
 }
 

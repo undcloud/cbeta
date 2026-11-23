@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
 import '../scripture/cache.dart';
+import '../common/app_log.dart';
 import '../scripture/index_update_service.dart';
 import '../scripture/offline_scan.dart';
 import 'api_rate_limiter.dart';
@@ -19,6 +21,15 @@ class DownloadManager extends ChangeNotifier {
   final List<DownloadGroup> _queue = [];
   final Map<String, LocalVersion> _versions = {};
   final Map<String, List<String>> _workJuans = {};
+
+  /// 面板每次重建都會問「完整/部分下載幾部」；直接從 `_versions` 逐 key
+  /// `split(':')` 再建 Set，會在數萬卷時每幀製造數 MB 垃圾。這裡改成按作
+  /// 品累計已下載卷數，查詢只做 map 走訪。
+  final Map<String, int> _downloadedByWork = {};
+  final Set<String> _downloadedWorks = {};
+  late final Set<String> _downloadedWorksView = UnmodifiableSetView(
+    _downloadedWorks,
+  );
   bool _workJuansDirty = false;
   final List<String> _failedWorkIds = [];
   String? _catalogRelease;
@@ -32,7 +43,6 @@ class DownloadManager extends ChangeNotifier {
   int _totalJuans = 0;
   final List<({DateTime time, int bytes})> _speedSamples = [];
   int _receivedBytes = 0;
-  DateTime _lastSpeedUpdate = DateTime.fromMillisecondsSinceEpoch(0);
 
   List<DownloadGroup> get queue => List.unmodifiable(_queue);
   Map<String, LocalVersion> get versions => Map.unmodifiable(_versions);
@@ -46,15 +56,25 @@ class DownloadManager extends ChangeNotifier {
   int get downloadedWorkCount => downloadedWorkIds.length;
   int get downloadedJuanCount => _versions.length;
 
-  Set<String> get downloadedWorkIds =>
-      _versions.keys.map((key) => key.split(':').first).toSet();
+  Set<String> get downloadedWorkIds => _downloadedWorksView;
 
   /// 已完成全部經卷的作品數；與 [partialWorkCount] 分開呈現，避免和待下載
   /// 清單相加時重複計算部分下載的作品。
-  int get completeWorkCount => downloadedWorkIds.where(isWorkDownloaded).length;
+  int get completeWorkCount => _countWorks(complete: true);
 
-  int get partialWorkCount =>
-      downloadedWorkIds.where(isWorkPartiallyDownloaded).length;
+  int get partialWorkCount => _countWorks(complete: false);
+
+  int _countWorks({required bool complete}) {
+    var count = 0;
+    for (final entry in _downloadedByWork.entries) {
+      final expected = _expectedJuans(entry.key).length;
+      if (expected <= 0) continue;
+      if (complete ? entry.value >= expected : entry.value < expected) {
+        count++;
+      }
+    }
+    return count;
+  }
 
   List<LocalVersion> versionsForWork(String work) =>
       _versions.values.where((version) => version.work == work).toList();
@@ -96,10 +116,8 @@ class DownloadManager extends ChangeNotifier {
         _speedSamples.first.time.isBefore(cutoff)) {
       _speedSamples.removeAt(0);
     }
-    if (now.difference(_lastSpeedUpdate) >= const Duration(milliseconds: 500)) {
-      _lastSpeedUpdate = now;
-      notifyListeners();
-    }
+    // 只留樣本給速度顯示：面板改由「每落盤一卷」等工作量點通知，
+    // 不再按 500ms 定時重繪。
   }
 
   Future<void> initialize() async {
@@ -124,6 +142,13 @@ class DownloadManager extends ChangeNotifier {
     _workJuans
       ..clear()
       ..addAll(savedWorkJuans);
+    _downloadedByWork.clear();
+    _downloadedWorks.clear();
+    for (final version in _versions.values) {
+      _downloadedWorks.add(version.work);
+      _downloadedByWork[version.work] =
+          (_downloadedByWork[version.work] ?? 0) + 1;
+    }
     _workJuansDirty = false;
     if (savedQueue.isNotEmpty) {
       await _saveQueue();
@@ -136,16 +161,17 @@ class DownloadManager extends ChangeNotifier {
   }
 
   bool isWorkDownloaded(String work) {
-    final juans = _expectedJuans(work);
-    if (juans.isEmpty) return false;
-    return juans.every((juan) => _versions.containsKey('$work:$juan'));
+    final downloaded = _downloadedByWork[work] ?? 0;
+    if (downloaded <= 0) return false;
+    final expected = _expectedJuans(work).length;
+    return expected > 0 && downloaded >= expected;
   }
 
   bool isWorkPartiallyDownloaded(String work) {
-    final juans = _expectedJuans(work);
-    if (juans.isEmpty) return false;
-    final downloaded = juans.where((j) => _versions.containsKey('$work:$j'));
-    return downloaded.isNotEmpty && downloaded.length < juans.length;
+    final downloaded = _downloadedByWork[work] ?? 0;
+    if (downloaded <= 0) return false;
+    final expected = _expectedJuans(work).length;
+    return expected > 0 && downloaded < expected;
   }
 
   /// 經目卷號只是「1..N」的推定值；下載過的作品以壓縮檔解析出的真實卷號為準。
@@ -181,6 +207,15 @@ class DownloadManager extends ChangeNotifier {
     if (_sameJuans(_workJuans[work] ?? const <String>[], juans)) return;
     _workJuans[work] = List.unmodifiable(juans);
     _workJuansDirty = true;
+  }
+
+  void _recordVersion(String work, LocalVersion version) {
+    final key = '$work:${version.juan}';
+    final existing = _versions.containsKey(key);
+    _versions[key] = version;
+    if (existing) return;
+    _downloadedWorks.add(work);
+    _downloadedByWork[work] = (_downloadedByWork[work] ?? 0) + 1;
   }
 
   bool _isItemComplete(DownloadItem item) => _expectedJuansForItem(
@@ -266,12 +301,14 @@ class DownloadManager extends ChangeNotifier {
       label.replaceFirst(RegExp(r'（\d+ 部）\s*$'), '（$itemCount 部）');
 
   void removeFromQueue(String groupId) {
+    AppLog.op('dl.remove');
     _queue.removeWhere((g) => g.id == groupId);
     _saveQueue();
     notifyListeners();
   }
 
   void clearQueue() {
+    AppLog.op('dl.clear');
     _queue.clear();
     _saveQueue();
     notifyListeners();
@@ -279,6 +316,7 @@ class DownloadManager extends ChangeNotifier {
 
   Future<void> startDownload() async {
     if (_status == DownloadStatus.downloading) return;
+    AppLog.op('dl.start');
     try {
       final meta = await catalogStore.readMeta();
       _catalogRelease = meta.releaseVersion.isEmpty
@@ -296,7 +334,6 @@ class DownloadManager extends ChangeNotifier {
     _totalJuans = 0;
     _speedSamples.clear();
     _receivedBytes = 0;
-    _lastSpeedUpdate = DateTime.fromMillisecondsSinceEpoch(0);
     _status = DownloadStatus.downloading;
     _progress = const DownloadProgress(
       totalItems: 0,
@@ -419,7 +456,10 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
-  Future<void> _downloadItem(DownloadItem item) async {
+  Future<void> _downloadItem(DownloadItem item) =>
+      AppLog.traced('download.item', () => _downloadItemImpl(item));
+
+  Future<void> _downloadItemImpl(DownloadItem item) async {
     final entry = CatalogCache.instance.lookupWork(item.work);
     var expected = _expectedJuansForItem(item);
     var pending = _pendingJuans(item.work, expected);
@@ -548,12 +588,15 @@ class DownloadManager extends ChangeNotifier {
       // 經卷一落地就把搜尋索引排在後面：攢著到下載結束才建的話，
       // 使用者第一次搜要把整藏重解析一遍。
       await offlineIndexQueue.add(work, volume.juan, path);
-      _versions['$work:${volume.juan}'] = LocalVersion(
-        work: work,
-        juan: volume.juan,
-        ver: volume.contentVersion ?? 'unknown',
-        release: release,
-        savedAt: DateTime.now().toUtc(),
+      _recordVersion(
+        work,
+        LocalVersion(
+          work: work,
+          juan: volume.juan,
+          ver: volume.contentVersion ?? 'unknown',
+          release: release,
+          savedAt: DateTime.now().toUtc(),
+        ),
       );
       await _saveVersions();
       _completedJuans++;
@@ -583,6 +626,26 @@ class DownloadManager extends ChangeNotifier {
     String? release,
     bool persist = true,
     bool flushIndex = true,
+    bool queueIndex = true,
+  }) => AppLog.traced(
+    'download.importVolumes',
+    () => _importVolumesImpl(
+      work,
+      volumes,
+      release: release,
+      persist: persist,
+      flushIndex: flushIndex,
+      queueIndex: queueIndex,
+    ),
+  );
+
+  Future<int> _importVolumesImpl(
+    String work,
+    Iterable<CachedScriptureVolume> volumes, {
+    required String? release,
+    required bool persist,
+    required bool flushIndex,
+    required bool queueIndex,
   }) async {
     final list = volumes.toList();
     if (list.isEmpty) return 0;
@@ -591,13 +654,18 @@ class DownloadManager extends ChangeNotifier {
     for (final volume in list) {
       try {
         final path = await scriptureVolumeStore.write(volume);
-        await offlineIndexQueue.add(work, volume.juan, path);
-        _versions['$work:${volume.juan}'] = LocalVersion(
-          work: work,
-          juan: volume.juan,
-          ver: volume.contentVersion ?? 'unknown',
-          release: release,
-          savedAt: DateTime.now().toUtc(),
+        if (queueIndex) {
+          await offlineIndexQueue.add(work, volume.juan, path);
+        }
+        _recordVersion(
+          work,
+          LocalVersion(
+            work: work,
+            juan: volume.juan,
+            ver: volume.contentVersion ?? 'unknown',
+            release: release,
+            savedAt: DateTime.now().toUtc(),
+          ),
         );
         stored++;
       } catch (e) {
@@ -610,20 +678,73 @@ class DownloadManager extends ChangeNotifier {
         await _saveVersions();
         await _saveWorkJuansIfDirty();
       }
-      notifyListeners();
+      // 匯入期不逐部通知：由 importer 按工作量（每 256 部）統一刷新，
+      // debug 與 release 走同一條路徑。
+    }
+    return stored;
+  }
+
+  /// 鏡像匯入用：經卷檔已由背景 worker 直接寫好，這裡只更新
+  /// 卷號、版本與索引佇列，避免把整卷 HTML 帶回主 isolate。
+  Future<int> registerImportedVolumes(
+    String work,
+    Iterable<({String juan, String path, String? version})> volumes, {
+    String? release,
+    bool queueIndex = true,
+  }) => AppLog.traced(
+    'download.registerVolumes',
+    () => _registerImportedVolumesImpl(
+      work,
+      volumes,
+      release: release,
+      queueIndex: queueIndex,
+    ),
+  );
+
+  Future<int> _registerImportedVolumesImpl(
+    String work,
+    Iterable<({String juan, String path, String? version})> volumes, {
+    required String? release,
+    required bool queueIndex,
+  }) async {
+    final list = [
+      for (final volume in volumes)
+        if (volume.path.isNotEmpty) volume,
+    ];
+    if (list.isEmpty) return 0;
+    _adoptWorkJuans(work, [for (final volume in list) volume.juan]);
+    var stored = 0;
+    for (final volume in list) {
+      if (queueIndex) {
+        await offlineIndexQueue.add(work, volume.juan, volume.path);
+      }
+      _recordVersion(
+        work,
+        LocalVersion(
+          work: work,
+          juan: volume.juan,
+          ver: volume.version ?? 'unknown',
+          release: release,
+          savedAt: DateTime.now().toUtc(),
+        ),
+      );
+      stored++;
     }
     return stored;
   }
 
   /// 鏡像匯入的階段性落盤：索引隊列、`versions.json`、`work_juans.json`。
-  Future<void> flushImportProgress() async {
-    await offlineIndexQueue.flush();
-    await _saveVersions();
-    await _saveWorkJuansIfDirty();
-    notifyListeners();
-  }
+  ///
+  /// 不發 UI 通知：importer 會在 flush 後按工作量統一刷新，兩種模式下一致。
+  Future<void> flushImportProgress() =>
+      AppLog.traced('download.flushProgress', () async {
+        await offlineIndexQueue.flush();
+        await _saveVersions();
+        await _saveWorkJuansIfDirty();
+      });
 
   void cancelDownload() {
+    AppLog.op('dl.cancel');
     _cancelled = true;
     _status = DownloadStatus.cancelled;
     notifyListeners();
@@ -631,6 +752,7 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void resumeDownload() {
+    AppLog.op('dl.resume');
     if (!isDownloading && hasQueuedItems) {
       unawaited(startDownload());
     }

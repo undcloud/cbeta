@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../common/app_log.dart';
 import '../widgets/display_text.dart';
 
 const giteeOwner = 'undclouds';
@@ -214,6 +215,14 @@ Future<void> openInstallPermissionSettings() async {
 
 /// 下載更新 APK 到暫存目錄，並回報下載進度（0.0–1.0）。
 Future<String> downloadUpdateApk(
+  AppUpdateInfo info,
+  ValueNotifier<double?> progress,
+) => AppLog.traced(
+  'update.downloadApk',
+  () => _downloadUpdateApkImpl(info, progress),
+);
+
+Future<String> _downloadUpdateApkImpl(
   AppUpdateInfo info,
   ValueNotifier<double?> progress,
 ) async {

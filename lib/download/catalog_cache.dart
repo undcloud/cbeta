@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
+import '../common/app_log.dart';
+
 @immutable
 class CatalogNode {
   const CatalogNode({
@@ -228,7 +230,9 @@ class CatalogCache extends ChangeNotifier {
 
   bool get isLoaded => _loaded;
 
-  Future<void> load() async {
+  Future<void> load() => AppLog.traced('catalog.load', _loadImpl);
+
+  Future<void> _loadImpl() async {
     if (_loaded) return;
     final loading = _loading;
     if (loading != null) return loading;

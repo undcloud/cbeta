@@ -7,8 +7,15 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart'
-    show ValueListenable, ValueNotifier, kIsWeb, visibleForTesting;
+    show
+        ValueListenable,
+        ValueNotifier,
+        debugPrint,
+        kDebugMode,
+        kIsWeb,
+        visibleForTesting;
 
+import '../common/app_log.dart';
 import '../search/conversion.dart';
 import 'cache.dart';
 import 'models.dart';
@@ -546,7 +553,14 @@ class OfflineIndexQueue {
   final List<OfflineScanTarget> _pending = [];
   final List<Future<void>> _inFlight = [];
 
-  Future<void> add(String work, String juan, String path) async {
+  /// 匯入期間專用的建置池：不與搜尋共用，匯入結束就 dispose，讓 worker
+  /// 的堆（含各 isolate 的索引快取）及早還給系統。搜索池仍按需另建。
+  OfflineScanPool? _pool;
+
+  Future<void> add(String work, String juan, String path) =>
+      AppLog.traced('index.queue.add', () => _addImpl(work, juan, path));
+
+  Future<void> _addImpl(String work, String juan, String path) async {
     if (kIsWeb || path.isEmpty) return;
     _pending.add(OfflineScanTarget(work: work, juan: juan, path: path));
     if (_pending.length < _batchSize) return;
@@ -557,11 +571,21 @@ class OfflineIndexQueue {
   }
 
   /// 把待辦交出去（下載結束、取消或換任務時呼叫）。
-  Future<void> flush() async {
+  Future<void> flush() => AppLog.traced('index.queue.flush', _flushImpl);
+
+  Future<void> _flushImpl() async {
     drain();
     while (_inFlight.isNotEmpty) {
       await Future.wait(List<Future<void>>.of(_inFlight));
     }
+  }
+
+  /// 匯入結束：丟掉未派出的待辦並釋放專用池。進行中的批次結果直接捨棄，
+  /// 下次掃描會因索引戳記不符重建，不會讀到半截資料。
+  void releaseWorkers() {
+    _pending.clear();
+    _pool?.dispose();
+    _pool = null;
   }
 
   void drain() {
@@ -575,9 +599,12 @@ class OfflineIndexQueue {
 
   List<OfflineScanTarget> get pendingTargets => List.unmodifiable(_pending);
 
-  Future<void> _runBatch(List<OfflineScanTarget> batch) async {
+  Future<void> _runBatch(List<OfflineScanTarget> batch) =>
+      AppLog.traced('index.queue.batch', () => _runBatchImpl(batch));
+
+  Future<void> _runBatchImpl(List<OfflineScanTarget> batch) async {
     final pool = offlineScanSupportsIsolate() && batch.first.path.isNotEmpty
-        ? sharedOfflineScanPool()
+        ? (_pool ??= OfflineScanPool())
         : null;
     if (pool == null) {
       await buildOfflineIndexBatch(batch);
@@ -1023,12 +1050,20 @@ class OfflineScanSession {
       _merged[work]?.hits ?? const [];
 
   /// 列出本地經卷，按作品與卷號排序；同一會話只列一次。
-  Future<void> prepare() async {
+  Future<void> prepare() => AppLog.traced('scan.prepare', _prepareImpl);
+
+  Future<void> _prepareImpl() async {
     if (_refs != null || _disposed) return;
     _slotCandidates = buildOfflinePattern(
       query,
     ).slots.map((slot) => slot.toList()).toList();
     final refs = [...await scriptureVolumeStore.listRefs()];
+    if (kDebugMode) {
+      debugPrint(
+        'SEARCH_DIAG offline prepare query="$query" refs=${refs.length} '
+        'candidates=${_slotCandidates.length}',
+      );
+    }
     refs.sort((left, right) {
       final byWork = left.work.compareTo(right.work);
       if (byWork != 0) return byWork;
@@ -1056,7 +1091,9 @@ class OfflineScanSession {
   }
 
   /// 掃描下一塊經卷。回傳 false 表示已沒有更多經卷可掃。
-  Future<bool> scanChunk() async {
+  Future<bool> scanChunk() => AppLog.traced('scan.chunk', _scanChunkImpl);
+
+  Future<bool> _scanChunkImpl() async {
     final refs = _refs;
     if (_disposed || refs == null) return false;
     if (_cursor >= refs.length) {
@@ -1089,6 +1126,13 @@ class OfflineScanSession {
       _finished = true;
       _rebuildResults();
       await _markIndexesVerifiedIfSafe();
+      if (kDebugMode) {
+        debugPrint(
+          'SEARCH_DIAG offline chunk scanned=$_cursor/${refs.length} '
+          'results=${_results.length} hits=$_termHits '
+          'missingIndexes=$_missingIndexes',
+        );
+      }
     }
     _notify();
     return true;
@@ -1333,6 +1377,15 @@ class OfflineScanPool {
     OfflineScanRequest request,
     int workerCount, {
     bool Function()? shouldAbort,
+  }) => AppLog.traced(
+    'scan.isolateRun',
+    () => _runImpl(request, workerCount, shouldAbort: shouldAbort),
+  );
+
+  Future<OfflineScanOutcome> _runImpl(
+    OfflineScanRequest request,
+    int workerCount, {
+    required bool Function()? shouldAbort,
   }) async {
     if (_disposed || request.targets.isEmpty) {
       return runOfflineScanInline(request, shouldAbort: shouldAbort);
@@ -1396,11 +1449,12 @@ class OfflineScanPool {
   Future<void> _buildGate = Future<void>.value();
 
   /// 把索引建置分給現成的 worker；池已釋放或卷數太少時自己在當前 isolate 做完。
-  Future<void> runBuild(OfflineIndexBuildRequest request, int workerCount) {
-    final next = _buildGate.then((_) => _runBuild(request, workerCount));
-    _buildGate = next.then<void>((_) {}, onError: (Object _) {});
-    return next;
-  }
+  Future<void> runBuild(OfflineIndexBuildRequest request, int workerCount) =>
+      AppLog.traced('scan.build', () async {
+        final next = _buildGate.then((_) => _runBuild(request, workerCount));
+        _buildGate = next.then<void>((_) {}, onError: (Object _) {});
+        return next;
+      });
 
   Future<void> _runBuild(
     OfflineIndexBuildRequest request,
@@ -1443,6 +1497,11 @@ class OfflineScanPool {
 
   /// 展開一部經的命中；卷數少到不值得並行時留在當前 isolate。
   Future<List<ScripturePassage>> runExpand(
+    OfflineExpandRequest request,
+    int workerCount,
+  ) => AppLog.traced('scan.expand', () => _runExpandImpl(request, workerCount));
+
+  Future<List<ScripturePassage>> _runExpandImpl(
     OfflineExpandRequest request,
     int workerCount,
   ) async {

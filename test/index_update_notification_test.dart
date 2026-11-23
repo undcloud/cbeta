@@ -8,6 +8,7 @@ import 'package:xuefo/scripture/cache.dart';
 import 'package:xuefo/scripture/index_maintenance.dart';
 import 'package:xuefo/scripture/index_update_notification.dart';
 import 'package:xuefo/scripture/index_update_service.dart';
+import 'package:xuefo/scripture/offline_scan.dart';
 
 class _FakeVolumeStore extends ScriptureVolumeStore {
   @override
@@ -29,7 +30,8 @@ class _FakeMaintenance extends ScriptureIndexMaintenance {
     void Function(int done, int total)? onProgress,
     bool Function()? shouldAbort,
     Future<void> Function()? beforeBatch,
-    int batchSize = 256,
+    int? batchSize,
+    OfflineScanPool? pool,
   }) async {
     if (beforeBatch != null) await beforeBatch();
     await onRebuild();

@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart' show RenderParagraph, ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 import '../scripture/cache.dart';
+import '../common/app_log.dart';
 import '../scripture/models.dart';
 import '../scripture/parse_runner.dart';
 import '../scripture/reader_blocks.dart';
@@ -144,6 +145,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   @override
   void initState() {
     super.initState();
+    AppLog.op('reader.open');
     currentPassage = widget.passage;
     currentHitIndex = widget.initialHitIndex;
     preferOnline = !offlineMode;
@@ -239,6 +241,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   Future<void> _toggleBookmark() async {
+    AppLog.op('bookmark.toggle');
     try {
       final bookmarks = await loadBookmarks();
       final index = bookmarks.indexWhere(
@@ -264,6 +267,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   Future<void> _showBookmarks() async {
+    AppLog.op('bookmark.list');
     late final List<ReaderBookmark> bookmarks;
     try {
       bookmarks = await loadBookmarks();
@@ -362,6 +366,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   void _openBookmark(ReaderBookmark bookmark) {
+    AppLog.op('bookmark.open');
     final passage = bookmark.toPassage();
     final online = !offlineMode;
     final nextFuture = _cachedJuan(passage, preferOnline: online);
@@ -383,6 +388,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   Future<void> _selectWork() async {
+    AppLog.op('reader.workpick');
     final passage = await showWorkPicker(context);
     if (passage == null || !mounted) return;
     final online = !offlineMode;
@@ -405,6 +411,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   Future<void> _runLocalSearch(SearchSelection selection) async {
+    AppLog.op('reader.search');
     final raw = selection.rawInput.trim();
     final selected = selection.query.trim();
     if (raw.isEmpty || selected.isEmpty) {
@@ -743,6 +750,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
       ContextMenuButtonItem(
         label: '查詞典',
         onPressed: () {
+          AppLog.op('dict.lookup');
           state.hideToolbar();
           final term = selectedText().trim();
           if (term.isNotEmpty) {
@@ -757,6 +765,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
       ContextMenuButtonItem(
         label: '複製',
         onPressed: () async {
+          AppLog.op('copy');
           await Clipboard.setData(ClipboardData(text: selectedText()));
           if (context.mounted) {
             ScaffoldMessenger.of(
@@ -769,6 +778,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
       ContextMenuButtonItem(
         label: '複製引文',
         onPressed: () {
+          AppLog.op('copy.cite');
           state.hideToolbar();
           final lineheads = selectedLineheads();
           copySelectedPassage(
@@ -783,6 +793,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
       ContextMenuButtonItem(
         label: '分享到其他軟件',
         onPressed: () {
+          AppLog.op('share');
           state.hideToolbar();
           SharePlus.instance.share(ShareParams(text: selectedText()));
         },
@@ -1078,6 +1089,14 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   Future<List<ScriptureLine>> _loadJuan(
     ScripturePassage passage, {
     required bool preferOnline,
+  }) => AppLog.traced(
+    'reader.loadJuan',
+    () => _loadJuanImpl(passage, preferOnline: preferOnline),
+  );
+
+  Future<List<ScriptureLine>> _loadJuanImpl(
+    ScripturePassage passage, {
+    required bool preferOnline,
   }) async {
     final linehead = passage.linehead;
     final workMatch = RegExp(
@@ -1116,6 +1135,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
 
   Future<void> _goToHit(int index) async {
     if (index < 0 || index >= widget.searchHits.length) return;
+    AppLog.op('hit.open');
     final passage = widget.searchHits[index];
     final online = !offlineMode;
     final nextFuture = _cachedJuan(passage, preferOnline: online);
@@ -1136,6 +1156,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   void _changeJuan(int direction) {
+    AppLog.op('juan.change', note: direction > 0 ? 'next' : 'prev');
     final availableJuans = currentPassage.availableJuans;
     final currentJuan = int.tryParse(currentPassage.juan ?? '');
     if (availableJuans.isEmpty || currentJuan == null) return;
@@ -1173,6 +1194,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
 
   void _selectJuan(int juan) {
     if (juan == int.tryParse(currentPassage.juan ?? '')) return;
+    AppLog.op('juan.select');
     final passage = currentPassage.copyWith(
       juan: '$juan',
       linehead: null,
@@ -1210,6 +1232,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   void _retryLoad() {
+    AppLog.op('read.retry');
     juanCache.clear();
     final online = !offlineMode;
     final nextFuture = _cachedJuan(currentPassage, preferOnline: online);

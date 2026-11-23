@@ -154,26 +154,28 @@ class _DictionaryHeaderDelegate extends SliverPersistentHeaderDelegate {
     final theme = Theme.of(context);
     final elevation = isExpanded && shrinkOffset > 0 ? 4.0 : 0.0;
 
-    return Material(
-      key: headerKey,
-      color: theme.colorScheme.surface,
-      elevation: elevation,
-      child: InkWell(
-        onTap: onToggle,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '${displayText(dictName, context)}（$entryCount）',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+    return SizedBox.expand(
+      child: Material(
+        key: headerKey,
+        color: theme.colorScheme.surface,
+        elevation: elevation,
+        child: InkWell(
+          onTap: onToggle,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${displayText(dictName, context)}（$entryCount）',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-              ),
-              Icon(isExpanded ? Icons.expand_less : Icons.expand_more),
-            ],
+                Icon(isExpanded ? Icons.expand_less : Icons.expand_more),
+              ],
+            ),
           ),
         ),
       ),
@@ -390,37 +392,39 @@ class _HomepageDictionaryHeaderDelegate extends SliverPersistentHeaderDelegate {
     final theme = Theme.of(context);
     final elevation = isExpanded && shrinkOffset > 0 ? 4.0 : 0.0;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 40),
-      child: Material(
-        key: headerKey,
-        color: theme.cardColor,
-        elevation: elevation,
-        borderRadius: BorderRadius.circular(12),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onToggle,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '${displayText(dictName, context)}（$entryCount）',
-                    style: const TextStyle(
-                      color: Color(0xFF176B67),
-                      fontWeight: FontWeight.w700,
-                      fontSize: 16,
+    return SizedBox.expand(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 40),
+        child: Material(
+          key: headerKey,
+          color: theme.cardColor,
+          elevation: elevation,
+          borderRadius: BorderRadius.circular(12),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onToggle,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${displayText(dictName, context)}（$entryCount）',
+                      style: const TextStyle(
+                        color: Color(0xFF176B67),
+                        fontWeight: FontWeight.w700,
+                        fontSize: 16,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-                Icon(
-                  isExpanded ? Icons.expand_less : Icons.expand_more,
-                  color: const Color(0xFF176B67),
-                ),
-              ],
+                  Icon(
+                    isExpanded ? Icons.expand_less : Icons.expand_more,
+                    color: const Color(0xFF176B67),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

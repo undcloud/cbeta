@@ -830,7 +830,7 @@ return scriptureDisplaySettings.showSimplifiedText
 - 模式切換的當下若已有 `submittedQuery`，首頁會立刻用新模式重跑一次；閱讀器也會清掉 `juanCache`、按新模式重新取卷。重跑會延到閱讀器轉場結束後才做，避免在背景重建整頁；
 - 全文快取以模式為 key（`online:<q>`／`offline:<q>`），切模式後不會拿另一邊的結果頂替；
 - 下載管理面板底部有除錯用的「清除索引／重建索引」按鈕（`searchIndexDebugEntriesVisible`，非 const 開關）：清除只刪 `cbeta_sidx/` 的段檔與舊 `.sidx`，不動 `.json`；重建是逐卷增量（戳記相符的卷會跳過），可以用來量測「索引到底省下多少時間」而不用重下兩萬多卷；入口穩定後把這個旗標改成 `false` 即隱藏。
-- **APP 升級後自動補索引**：`lib/scripture/index_update_service.dart` 把 `sidxFormatVersion`、`sidxNormVersion`、`sidxFlagsApplied` 組成 `currentIndexVersion`，完成版本記在 SharedPreferences `cbeta_sidx_index_version`（只在完整走完全部經卷後才寫）。啟動時若本機標記缺失或較低，等第一幀後在背景用 `rebuildIndexes(batchSize: 64)` 逐卷增量重建；single-flight，且每批前若 `DownloadManager`／`UpdateManager` 正在跑就暫緩。沒有本地經卷時只記版本、不顯示進度。重建期間下載管理面板顯示「搜尋索引更新」卡片，首頁入口按鈕也会随之閃爍；
+- **APP 升級後自動補索引**：`lib/scripture/index_update_service.dart` 把 `sidxFormatVersion`、`sidxNormVersion`、`sidxFlagsApplied` 組成 `currentIndexVersion`，完成版本記在 SharedPreferences `cbeta_sidx_index_version`（只在完整走完全部經卷後才寫）。啟動時若本機標記缺失或較低，等第一幀後在背景用 `rebuildIndexes(batchSize: 64)` 逐卷增量重建；single-flight，且每批前若 `DownloadManager`／`UpdateManager` 正在跑就暫緩。沒有本地經卷時只記版本、不顯示進度。重建期間下載管理面板顯示「搜尋索引更新」卡片，首頁入口按鈕也会随之显示进行中状态；
 - **離線全文搜尋遇到索引更新會等待**：`_loadKeywordResults` 在離線分支先看 `indexUpdateService`。版本落後就先啟動更新；若更新進行中，頁面顯示同一張進度卡（不建立 `OfflineScanSession`、不查舊索引），`waitForCompletion()` 後自動續跑原本的查詢。切換查詢、模式或清空搜尋時，舊的等待因 `requestToken` 不符而不再寫回畫面。重建失敗時仍會續跑搜尋，索引缺漏由掃描端逐卷補建。
 
 ### 11.5 在线全文延迟

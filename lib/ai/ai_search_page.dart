@@ -3,6 +3,7 @@ import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/foundation.dart';
 import '../ai/ai_chunk.dart';
 import '../ai/ai_search_service.dart';
+import '../common/app_log.dart';
 import '../scripture/models.dart';
 import '../search/conversion.dart';
 import '../settings/display_settings.dart';
@@ -51,9 +52,13 @@ class _AiSearchPageState extends State<AiSearchPage> {
     super.dispose();
   }
 
-  Future<void> search([String? value]) async {
+  Future<void> search([String? value]) =>
+      AppLog.traced('ai.search', () => _searchImpl(value));
+
+  Future<void> _searchImpl([String? value]) async {
     final input = (value ?? controller.text).trim();
     if (input.isEmpty) return;
+    AppLog.op('ai.search');
     controller.text = input;
     FocusScope.of(context).unfocus();
     aiService.cancel();

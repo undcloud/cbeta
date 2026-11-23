@@ -5,6 +5,7 @@ import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../cbeta_api_headers.dart';
+import '../common/app_log.dart';
 import '../dictionary/fodict_catalog.dart';
 import '../dictionary/fodict_download_manager.dart';
 import '../dictionary/fodict_service.dart';
@@ -101,7 +102,10 @@ void resetWorkPickerResponseCache() {
   WorkPickerResponseCache.json.clear();
 }
 
-Future<Map<String, dynamic>> cachedPickerJson(
+Future<Map<String, dynamic>> cachedPickerJson(Uri uri, String serviceName) =>
+    AppLog.traced('picker.json', () => _cachedPickerJsonImpl(uri, serviceName));
+
+Future<Map<String, dynamic>> _cachedPickerJsonImpl(
   Uri uri,
   String serviceName,
 ) async {

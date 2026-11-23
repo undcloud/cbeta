@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 
+import '../common/app_log.dart';
 import 'fodict_key_index.dart';
 
 /// 一部已解析詞典的查表資料。
@@ -391,7 +392,10 @@ class FodictService {
   ///
   /// 已建好 sidecar 的詞典只做一次 `stat`，不會重讀 `.dat`；未建過的才會
   /// 解析並寫檔。放在開頁時跑，第一次字典查詢就不必臨時逐部解析。
-  Future<void> warmKeyIndexes(String baseDir) async {
+  Future<void> warmKeyIndexes(String baseDir) =>
+      AppLog.traced('dictionary.warm', () => _warmKeyIndexesImpl(baseDir));
+
+  Future<void> _warmKeyIndexesImpl(String baseDir) async {
     final List<FodictInfo> dicts;
     try {
       dicts = await getDictionaries(baseDir);
@@ -619,6 +623,15 @@ class FodictService {
     String baseDir,
     String query, {
     int maxResults = 50,
+  }) => AppLog.traced(
+    'dictionary.search',
+    () => _searchImpl(baseDir, query, maxResults: maxResults),
+  );
+
+  Future<List<FodictEntry>> _searchImpl(
+    String baseDir,
+    String query, {
+    required int maxResults,
   }) async {
     if (query.trim().isEmpty) return [];
 

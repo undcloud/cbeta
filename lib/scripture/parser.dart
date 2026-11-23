@@ -1,6 +1,7 @@
 import 'package:html/dom.dart' as html_dom;
 import 'package:html/parser.dart' show parseFragment;
 
+import '../common/app_log.dart';
 import 'models.dart';
 
 /// 逐行解析用到的正則只構造一次:離線搜尋會一次解析數萬行經文,
@@ -98,7 +99,10 @@ String visibleScriptureLine(
 /// 一次不該讓這個數字繼續長。
 int debugScriptureHtmlParses = 0;
 
-List<ScriptureLine> parseScriptureHtml(String source) {
+List<ScriptureLine> parseScriptureHtml(String source) =>
+    AppLog.tracedSync('scripture.parse', () => _parseScriptureHtmlImpl(source));
+
+List<ScriptureLine> _parseScriptureHtmlImpl(String source) {
   debugScriptureHtmlParses += 1;
   final fragment = parseFragment(_stripInlineTokenSpans(source));
   final root = fragment.querySelector('#body') ?? fragment;

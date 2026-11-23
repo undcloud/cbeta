@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
 import '../cbeta_api_headers.dart';
+import '../common/app_log.dart';
 import '../common/cbeta_http_client.dart';
 import '../scripture/models.dart';
 import '../common/text_patterns.dart';
@@ -39,6 +40,15 @@ Future<SearchBatch> fetchSearchBatch(
   String query, {
   int start = 0,
   http.Client? client,
+}) => AppLog.traced(
+  'search.fetchBatch',
+  () => _fetchSearchBatchImpl(query, start: start, client: client),
+);
+
+Future<SearchBatch> _fetchSearchBatchImpl(
+  String query, {
+  required int start,
+  required http.Client? client,
 }) async {
   const pageSize = 20;
   // facet 會讓伺服器多做一輪彙總（實測慢 2～5 倍，單字查詢可差十幾秒），

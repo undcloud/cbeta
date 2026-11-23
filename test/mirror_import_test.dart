@@ -1,14 +1,18 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xuefo/download/catalog_cache.dart';
 import 'package:xuefo/download/download_manager.dart';
 import 'package:xuefo/download/download_store.dart';
 import 'package:xuefo/download/work_archive.dart';
+import 'package:xuefo/mirror/mirror_importer.dart';
 import 'package:xuefo/mirror/mirror_models.dart';
 import 'package:xuefo/scripture/cache.dart';
+import 'package:xuefo/scripture/offline_scan.dart';
 
 Uint8List buildZip(Map<String, String> files) {
   final archive = Archive();
@@ -84,6 +88,59 @@ void main() {
       expect(formatMirrorBytes(0), '0 B');
       expect(formatMirrorBytes(528030605), '503.6 MB');
       expect(formatMirrorBytes(2 * 1024 * 1024 * 1024), '2.0 GB');
+    });
+  });
+
+  group('MirrorPendingState', () {
+    test('json round trip keeps interrupted progress', () {
+      final state = MirrorPendingState(
+        release: '2026.R2',
+        etag: 'etag',
+        totalBytes: 1000,
+        receivedBytes: 400,
+        totalWorks: 10,
+        works: 3,
+        juans: 20,
+        phase: MirrorImportPhase.extracting,
+        updatedAt: DateTime.utc(2026, 11, 12, 8),
+      );
+      final restored = MirrorPendingState.fromJson(state.toJson());
+      expect(restored.release, '2026.R2');
+      expect(restored.totalBytes, 1000);
+      expect(restored.receivedBytes, 400);
+      expect(restored.totalWorks, 10);
+      expect(restored.works, 3);
+      expect(restored.juans, 20);
+      expect(restored.phase, MirrorImportPhase.extracting);
+      expect(restored.updatedAt, DateTime.utc(2026, 11, 12, 8));
+      expect(restored.isResumable, isTrue);
+      expect(restored.fullyDownloaded, isFalse);
+    });
+
+    test('importer restores interrupted progress after restart', () async {
+      final pending = MirrorPendingState(
+        release: '2026.R2',
+        totalBytes: 1000,
+        receivedBytes: 400,
+        totalWorks: 10,
+        works: 3,
+        juans: 20,
+        phase: MirrorImportPhase.extracting,
+        updatedAt: DateTime.utc(2026, 11, 12, 8),
+      );
+      SharedPreferences.setMockInitialValues({
+        'mirror_pending_state': jsonEncode(pending.toJson()),
+      });
+
+      final importer = MirrorImporter();
+      await importer.initialize();
+
+      expect(importer.phase, MirrorImportPhase.cancelled);
+      expect(importer.receivedBytes, 400);
+      expect(importer.totalBytes, 1000);
+      expect(importer.works, 3);
+      expect(importer.juans, 20);
+      expect(importer.message, contains('繼續'));
     });
   });
 
@@ -203,5 +260,64 @@ void main() {
         'T0001': ['1', '2'],
       });
     });
+    test('registerImportedVolumes adopts worker-written files', () async {
+      final manager = DownloadManager();
+      final path = await volumeStore.write(
+        const CachedScriptureVolume(
+          work: 'T0001',
+          juan: '1',
+          html: '<p>卷一</p>',
+          contentVersion: '2026.R2',
+        ),
+      );
+
+      final stored = await manager.registerImportedVolumes('T0001', [
+        (juan: '1', path: path, version: '2026.R2'),
+        (juan: '2', path: '', version: null),
+      ], release: 'local-1');
+
+      expect(stored, 1);
+      expect(manager.versions['T0001:1']?.release, 'local-1');
+      expect(manager.versions.containsKey('T0001:2'), isFalse);
+      expect(manager.downloadedWorkIds, contains('T0001'));
+      expect(manager.completeWorkCount, 1);
+      expect(manager.partialWorkCount, 0);
+      expect(manager.isWorkDownloaded('T0001'), isTrue);
+
+      await manager.flushImportProgress();
+
+      final saved = await store.loadVersions();
+      expect(saved['T0001:1']?.ver, '2026.R2');
+      expect(await store.loadWorkJuans(), {
+        'T0001': ['1'],
+      });
+    });
+
+    test(
+      'queueIndex: false registers volumes without queueing index work',
+      () async {
+        final manager = DownloadManager();
+        final path = await volumeStore.write(
+          const CachedScriptureVolume(
+            work: 'T0002',
+            juan: '1',
+            html: '<p>卷一</p>',
+            contentVersion: '2026.R2',
+          ),
+        );
+
+        final stored = await manager.registerImportedVolumes(
+          'T0002',
+          [(juan: '1', path: path, version: '2026.R2')],
+          release: 'local-2',
+          queueIndex: false,
+        );
+
+        expect(stored, 1);
+        expect(manager.versions['T0002:1']?.release, 'local-2');
+        // 分步匯入的解壓階段只落盤，索引留到第二階段統一建。
+        expect(offlineIndexQueue.pendingTargets, isEmpty);
+      },
+    );
   });
 }
