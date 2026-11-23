@@ -539,6 +539,7 @@ class AppLog {
   /// 解壓期每 5 秒取樣：RSS 拆分 + 按標籤聚合的映射總量（只取 scudo 與
   /// 匿名頁，避免把 top5 的長列表塞進每個樣本）。取不到時回空字串。
   static String nativeLabels() {
+    if (!kDebugMode) return '';
     try {
       final blocks = _smapsBlocks();
       if (blocks == null) return '';
