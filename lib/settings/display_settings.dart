@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../common/app_log.dart';
+
 final scriptureDisplaySettings = ScriptureDisplaySettings();
 
 class ScriptureDisplaySettings extends ChangeNotifier {
@@ -126,22 +128,43 @@ class ScriptureDisplaySettings extends ChangeNotifier {
     bool? showSimplifiedText,
     bool? showOriginalText,
   }) async {
-    if (fontSize != null) this.fontSize = fontSize.clamp(14, 32);
+    final changed = <String>[];
+    if (fontSize != null) {
+      this.fontSize = fontSize.clamp(14, 32);
+      changed.add('font=${this.fontSize}');
+    }
     if (lineHeight != null) {
       this.lineHeight = (lineHeight.clamp(1.2, 3.0) * 10).round() / 10;
+      changed.add('lh=${this.lineHeight.toStringAsFixed(1)}');
     }
-    if (fontFamily != null) this.fontFamily = fontFamily;
-    if (backgroundTheme != null) this.backgroundTheme = backgroundTheme;
-    if (showCollation != null) this.showCollation = showCollation;
+    if (fontFamily != null) {
+      this.fontFamily = fontFamily;
+      changed.add('fam=$fontFamily');
+    }
+    if (backgroundTheme != null) {
+      this.backgroundTheme = backgroundTheme;
+      changed.add('bg=$backgroundTheme');
+    }
+    if (showCollation != null) {
+      this.showCollation = showCollation;
+      changed.add('coll=${showCollation ? 'on' : 'off'}');
+    }
     if (showLineBeginnings != null) {
       this.showLineBeginnings = showLineBeginnings;
+      changed.add('lb=${showLineBeginnings ? 'on' : 'off'}');
     }
+    var modeChanged = false;
     if (showSimplifiedText != null) {
       this.showSimplifiedText = showSimplifiedText;
+      modeChanged = true;
     }
     if (showOriginalText != null) {
       this.showOriginalText = showOriginalText;
+      modeChanged = true;
     }
+    if (modeChanged) changed.add('mode=$scriptMode');
+    // 字體／行距改動的真正分配發生在下一幀重建，op 行只看得到點下去那一刻。
+    AppLog.tickLater('settings.display', note: changed.join(' '));
     notifyListeners();
 
     final preferences = _preferences;

@@ -169,3 +169,15 @@
 `keeps the paragraph role when a line anchor heads the paragraph`、
 `test/widget_test.dart` 的 `styles the byline of a downloaded volume`；
 樣本與由來登記在 `test/html_conflict_cases.md` 的 C-16。
+
+### CBETA API 下載的記憶體記錄（debug 專用）
+
+`DownloadManager.startDownload()` 開頭寫 `AppLog.memoryBegin('cbeta-api')` 並把
+`phase` 設為 `down`；每卷落盤與每部收尾更新 `works/juans`，每部另外留一列
+`note=w=<work>` 的 tick，方便把 RSS 跳升對到當時下載的作品。結束時（成功、取消
+或例外）在 `finally` 裡打 `post-download` 堆探針並寫 `end` 列。
+
+這條路徑以整部作品 ZIP 為單位全量讀進記憶體，再解壓成全部卷的 HTML 字串逐卷
+落盤，峰值取決於單部最大作品，與 `apiRateLimiter` 的並發無關。`memory.log`
+上限 4 MB（實測每小時約 100 KB），8 小時長跑不會途中輪替；所有呼叫在 release
+下都是空操作。

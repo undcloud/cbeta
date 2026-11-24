@@ -3467,7 +3467,7 @@ void main() {
   });
 
   testWidgets(
-    'homepage searches keyword and catalog concurrently and prioritizes catalog matches',
+    'homepage searches keyword and catalog concurrently and keeps keyword order',
     (tester) async {
       SharedPreferences.setMockInitialValues({});
       await scriptureDisplaySettings.load();
@@ -3557,10 +3557,10 @@ void main() {
 
         expect(find.text('T0001 一般命中'), findsOneWidget);
         expect(find.text('T0002 經目匹配02'), findsNWidgets(2));
-        // 經目命中的作品要排在只有全文命中的作品前面。
+        // 全文區塊保持 API 回傳順序；經目命中不再被拉到前面。
         expect(
-          tester.getTopLeft(find.text('T0002 經目匹配02').last).dy,
-          lessThan(tester.getTopLeft(find.text('T0001 一般命中')).dy),
+          tester.getTopLeft(find.text('T0001 一般命中')).dy,
+          lessThan(tester.getTopLeft(find.text('T0002 經目匹配02').last).dy),
         );
         expect(find.text('B0003 全文命中3'), findsOneWidget);
 

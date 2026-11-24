@@ -39,44 +39,51 @@ Future<ScripturePassage?> showWorkPicker(
   int initialTab = 0,
   bool autoOpenDictionarySelection = false,
   String? initialDictionaryQuery,
-}) => showGeneralDialog<ScripturePassage>(
-  context: context,
-  barrierDismissible: true,
-  barrierLabel: '關閉選擇佛經',
-  barrierColor: Colors.black54,
-  transitionDuration: const Duration(milliseconds: 180),
-  pageBuilder: (dialogContext, _, _) {
-    final screen = MediaQuery.sizeOf(dialogContext);
-    return SafeArea(
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: SizedBox(
-          width: (screen.width * 0.78).clamp(280, 460).toDouble(),
-          height: screen.height,
-          child: Material(
-            elevation: 16,
-            clipBehavior: Clip.antiAlias,
-            borderRadius: const BorderRadius.horizontal(
-              right: Radius.circular(16),
-            ),
-            child: WorkPickerPage(
-              initialTab: initialTab,
-              autoOpenDictionarySelection: autoOpenDictionarySelection,
-              initialDictionaryQuery: initialDictionaryQuery,
+}) async {
+  // 左側選經欄首次展開要解析經目 JSON、暖詞典索引，落定樣本放在 1.5 秒後；
+  // 關閉後再取一次，看列表 widget 釋放後水位回不回來。
+  AppLog.tickLater('workpick.open', note: 'tab=$initialTab', delayMs: 1500);
+  final result = await showGeneralDialog<ScripturePassage>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: '關閉選擇佛經',
+    barrierColor: Colors.black54,
+    transitionDuration: const Duration(milliseconds: 180),
+    pageBuilder: (dialogContext, _, _) {
+      final screen = MediaQuery.sizeOf(dialogContext);
+      return SafeArea(
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: SizedBox(
+            width: (screen.width * 0.78).clamp(280, 460).toDouble(),
+            height: screen.height,
+            child: Material(
+              elevation: 16,
+              clipBehavior: Clip.antiAlias,
+              borderRadius: const BorderRadius.horizontal(
+                right: Radius.circular(16),
+              ),
+              child: WorkPickerPage(
+                initialTab: initialTab,
+                autoOpenDictionarySelection: autoOpenDictionarySelection,
+                initialDictionaryQuery: initialDictionaryQuery,
+              ),
             ),
           ),
         ),
-      ),
-    );
-  },
-  transitionBuilder: (context, animation, _, child) => SlideTransition(
-    position: Tween<Offset>(
-      begin: const Offset(-1, 0),
-      end: Offset.zero,
-    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOut)),
-    child: child,
-  ),
-);
+      );
+    },
+    transitionBuilder: (context, animation, _, child) => SlideTransition(
+      position: Tween<Offset>(
+        begin: const Offset(-1, 0),
+        end: Offset.zero,
+      ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOut)),
+      child: child,
+    ),
+  );
+  AppLog.tickLater('workpick.close');
+  return result;
+}
 
 class WorkPickerPage extends StatefulWidget {
   const WorkPickerPage({
@@ -641,6 +648,12 @@ class _WorkPickerPageState extends State<WorkPickerPage>
       if (downloadMode) {
         _addWorksToSelection(node.collectWorkIds());
       }
+      AppLog.tickLater(
+        'picker.catalog',
+        note:
+            '${_tabs[tab]} '
+            '${query.length > 24 ? query.substring(0, 24) : query}',
+      );
     } catch (exception) {
       if (!mounted) return;
       setState(() {
@@ -671,6 +684,7 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     } else if (tab == _tabDynasty && dynasties.isEmpty) {
       await _loadDynasties();
     }
+    AppLog.tickLater('picker.tab', note: _tabs[tab], delayMs: 1200);
     _autoSelectCurrentView();
     _restoreSavedScroll(tab);
   }

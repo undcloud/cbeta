@@ -80,6 +80,21 @@ class SidxSegmentEntry {
   }
 }
 
+/// 掃描一卷後真正需要留下的東西。
+///
+/// 命中數、第一處行首與標題都是小物件；正文視圖不留，區塊緩衝才能重複使用。
+class SidxVolumeScanFacts {
+  const SidxVolumeScanFacts({
+    required this.matches,
+    this.linehead = '',
+    this.title = '',
+  });
+
+  final int matches;
+  final String linehead;
+  final String title;
+}
+
 /// 一段的旁車清單。同一卷在追加式檔案裡可能出現多次，只保留最後一筆。
 class SidxSegmentMeta {
   SidxSegmentMeta(this.segmentId, [Map<String, SidxSegmentEntry>? entries])
@@ -228,7 +243,7 @@ class SidxSegmentStore {
         return null;
       }
       final handle = blockingIo ? file.openSync() : await file.open();
-      final reader = SidxSegmentReader._(handle, path, blockingIo);
+      final reader = SidxSegmentReader._(handle, blockingIo);
       _readerCache[path] = reader;
       while (_readerCache.length > _readerCacheLimit) {
         final eldest = _readerCache.keys.first;
@@ -389,34 +404,56 @@ class SidxSegmentStore {
 /// 控制代碼由 [SidxSegmentStore.openReader] 跨塊重用，掃描時不再每塊重開
 /// 檔；同一 worker 可能同時被派到掃描與建置工作，讀寫位置必須排隊。
 class SidxSegmentReader {
-  SidxSegmentReader._(this._file, this._blobPath, this._blockingIo);
+  SidxSegmentReader._(this._file, this._blockingIo);
 
   final RandomAccessFile _file;
-  final String _blobPath;
   final bool _blockingIo;
   Future<void> _gate = Future<void>.value();
 
-  /// 同一段內有多卷要讀時，合併成一次區塊讀。
+  /// 一個 isolate 共用一塊掃描緩衝。worker 的命令本來就一條條跑，區塊讀與
+  /// 解碼之間沒有 await，不會被別的讀取蓋掉；主 isolate 走非同步讀，不碰
+  /// 這塊緩衝。上限 32 MB，超過就退回單次 read，不讓常駐緩衝跟著最大段長大。
+  static Uint8List? _scanScratch;
+  static const int _scanScratchLimitBytes = 32 * 1024 * 1024;
+
+  static Uint8List? _scratchFor(int length) {
+    if (length <= 0 || length > _scanScratchLimitBytes) return null;
+    final current = _scanScratch;
+    if (current != null && current.length >= length) {
+      return Uint8List.sublistView(current, 0, length);
+    }
+    return _scanScratch = Uint8List(length);
+  }
+
+  /// 同一段內有多卷要讀時，合併成一次區塊讀並在區塊還熱時直接掃描。
   ///
-  /// 逐卷 `setPosition + read` 在 2 萬卷時是兩萬次系統呼叫；段內需要的卷夠密
-  /// （字集判定後仍留下大半）就整段讀一次，只為零星幾卷讀 100 KB 反而浪費。
-  Future<void> prefetchVolumes(Iterable<SidxSegmentEntry> entries) {
+  /// 回傳 `entry.key -> 摘要`，呼叫端不必再持有正文視圖。以前把每卷的
+  /// `sublistView` 放進快取，視圖會釘住整個區塊；2 萬卷一輪下來 scudo
+  /// 高水位一路疊到 GB 級。現在區塊讀進共用緩衝，解碼掃完就覆蓋，只留
+  /// 幾十 Byte 的摘要。
+  Future<Map<String, SidxVolumeScanFacts>> prefetchScan(
+    Iterable<SidxSegmentEntry> entries,
+    QueryPattern pattern,
+  ) {
     final pending = <SidxSegmentEntry>[];
     var needed = 0;
     for (final entry in entries) {
-      if (_rememberVolume(_volumeCacheKey(entry)) != null) continue;
       pending.add(entry);
       needed += entry.byteLength;
     }
-    if (pending.length < _prefetchMinVolumes) return Future<void>.value();
+    if (pending.length < _prefetchMinVolumes) {
+      return Future<Map<String, SidxVolumeScanFacts>>.value(const {});
+    }
     pending.sort((left, right) => left.offset.compareTo(right.offset));
     final start = pending.first.offset;
     final end = pending.last.offset + pending.last.byteLength;
     final span = end - start;
     if (span <= 0 || needed < span * _prefetchMinDensity) {
-      return Future<void>.value();
+      return Future<Map<String, SidxVolumeScanFacts>>.value(const {});
     }
-    final next = _gate.then((_) => _readRange(pending, start, end));
+    final next = _gate.then(
+      (_) => _readRangeFacts(pending, start, end, pattern),
+    );
     _gate = next.then<void>((_) {}, onError: (Object _) {});
     return next;
   }
@@ -424,67 +461,85 @@ class SidxSegmentReader {
   static const int _prefetchMinVolumes = 6;
   static const double _prefetchMinDensity = 0.5;
 
-  String _volumeCacheKey(SidxSegmentEntry entry) =>
-      '$_blobPath@${entry.offset}:${entry.byteLength}:${entry.sourceStamp}';
-
-  Future<void> _readRange(
+  Future<Map<String, SidxVolumeScanFacts>> _readRangeFacts(
     List<SidxSegmentEntry> entries,
     int start,
     int end,
+    QueryPattern pattern,
   ) async {
+    final facts = <String, SidxVolumeScanFacts>{};
     try {
       final Uint8List block;
       if (_blockingIo) {
-        _file.setPositionSync(start);
-        block = _file.readSync(end - start);
+        final scratch = _scratchFor(end - start);
+        if (scratch != null) {
+          _file.setPositionSync(start);
+          final read = _file.readIntoSync(scratch);
+          if (read != end - start) return facts;
+          block = scratch;
+        } else {
+          _file.setPositionSync(start);
+          block = _file.readSync(end - start);
+        }
       } else {
         await _file.setPosition(start);
         block = await _file.read(end - start);
       }
-      if (block.length != end - start) return;
+      if (block.length != end - start) return facts;
       debugSidxRangeReads += 1;
+      debugSidxRangeBytes += block.length;
       for (final entry in entries) {
         final local = entry.offset - start;
         if (local < 0 || local + entry.byteLength > block.length) continue;
-        // 複製單卷，不讓快取視圖釘住整個區塊。
-        final bytes = Uint8List.fromList(
-          Uint8List.sublistView(block, local, local + entry.byteLength),
-        );
         final volume = decodeSidxForScan(
-          bytes,
+          Uint8List.sublistView(block, local, local + entry.byteLength),
           work: entry.work,
           juan: entry.juan,
         );
         if (volume == null || volume.sourceStamp != entry.sourceStamp) continue;
         debugSidxBodyReads += 1;
-        _cacheVolume(_volumeCacheKey(entry), volume);
+        facts[entry.key] = _factsFor(volume, pattern);
       }
     } catch (_) {
       // 區塊讀失敗就退回逐卷讀，不影響結果。
     }
+    return facts;
   }
 
-  Future<SidxScanVolume?> readVolume(SidxSegmentEntry entry) {
-    final next = _gate.then((_) => _readVolume(entry));
+  /// 零星幾卷不走整段預讀，但仍只留摘要，不把卷視圖帶出去。
+  Future<SidxVolumeScanFacts?> scanVolume(
+    SidxSegmentEntry entry,
+    QueryPattern pattern,
+  ) {
+    final next = _gate.then((_) => _scanVolume(entry, pattern));
     _gate = next.then<void>((_) {}, onError: (Object _) {});
     return next;
   }
 
-  Future<SidxScanVolume?> _readVolume(SidxSegmentEntry entry) async {
-    final cacheKey = _volumeCacheKey(entry);
-    final cached = _rememberVolume(cacheKey);
-    if (cached != null) return cached;
+  Future<SidxVolumeScanFacts?> _scanVolume(
+    SidxSegmentEntry entry,
+    QueryPattern pattern,
+  ) async {
     try {
       final Uint8List bytes;
       if (_blockingIo) {
-        _file.setPositionSync(entry.offset);
-        bytes = _file.readSync(entry.byteLength);
+        final scratch = _scratchFor(entry.byteLength);
+        if (scratch != null) {
+          _file.setPositionSync(entry.offset);
+          final read = _file.readIntoSync(scratch);
+          if (read != entry.byteLength) return null;
+          bytes = scratch;
+        } else {
+          _file.setPositionSync(entry.offset);
+          bytes = _file.readSync(entry.byteLength);
+        }
       } else {
         await _file.setPosition(entry.offset);
         bytes = await _file.read(entry.byteLength);
       }
       if (bytes.length != entry.byteLength) return null;
       debugSidxBodyReads += 1;
+      debugSidxBodyBytes += bytes.length;
       final volume = decodeSidxForScan(
         bytes,
         work: entry.work,
@@ -493,11 +548,27 @@ class SidxSegmentReader {
       if (volume == null || volume.sourceStamp != entry.sourceStamp) {
         return null;
       }
-      _cacheVolume(cacheKey, volume);
-      return volume;
+      return _factsFor(volume, pattern);
     } catch (_) {
       return null;
     }
+  }
+
+  static SidxVolumeScanFacts _factsFor(
+    SidxScanVolume volume,
+    QueryPattern pattern,
+  ) {
+    final tally = countNormMatches(volume.bytes, pattern);
+    if (tally.count == 0) {
+      return const SidxVolumeScanFacts(matches: 0);
+    }
+    return SidxVolumeScanFacts(
+      matches: tally.count,
+      linehead: tally.firstStart < 0
+          ? ''
+          : volume.lineheadAt(tally.firstStart) ?? '',
+      title: volume.title,
+    );
   }
 
   Future<void> close() async {
@@ -749,35 +820,6 @@ SidxSegmentReader? _rememberReader(String path) {
   return cached;
 }
 
-final LinkedHashMap<String, SidxScanVolume> _volumeCache = LinkedHashMap();
-final Map<String, int> _volumeSizes = {};
-int _volumeCacheBytes = 0;
-const int _volumeCacheBudgetBytes = 24 * 1024 * 1024;
-
-SidxScanVolume? _rememberVolume(String key) {
-  final entry = _volumeCache.remove(key);
-  if (entry == null) return null;
-  _volumeCache[key] = entry;
-  return entry;
-}
-
-void _cacheVolume(String key, SidxScanVolume volume) {
-  // 視圖會保留整個編碼檔，按來源長度計價才不會低估記憶體。
-  final size = volume.byteLength + 64;
-  final replaced = _volumeSizes.remove(key);
-  if (replaced != null) _volumeCacheBytes -= replaced;
-  _volumeCache.remove(key);
-  _volumeCache[key] = volume;
-  _volumeSizes[key] = size;
-  _volumeCacheBytes += size;
-  while (_volumeCacheBytes > _volumeCacheBudgetBytes &&
-      _volumeCache.isNotEmpty) {
-    final eldest = _volumeCache.keys.first;
-    _volumeCache.remove(eldest);
-    _volumeCacheBytes -= _volumeSizes.remove(eldest) ?? 0;
-  }
-}
-
 void clearSidxSegmentCaches() {
   for (final reader in _readerCache.values) {
     reader.closeSync();
@@ -785,7 +827,28 @@ void clearSidxSegmentCaches() {
   _readerCache.clear();
   _metaCache.clear();
   _metaCacheBytes = 0;
-  _volumeCache.clear();
-  _volumeSizes.clear();
-  _volumeCacheBytes = 0;
+  SidxSegmentReader._scanScratch = null;
 }
+
+/// 診斷用：目前 isolate 累積的讀取量與快取實際佔用。
+///
+/// 掃描命令前後各取一次相減，就能把 worker 的 I/O 與快取歸因到單次查詢，
+/// 而不是只從整程 RSS 猜。
+({
+  int rangeReads,
+  int rangeBytes,
+  int bodyReads,
+  int bodyBytes,
+  int metaBytes,
+  int scratchBytes,
+  int readers,
+})
+debugSidxScanStats() => (
+  rangeReads: debugSidxRangeReads,
+  rangeBytes: debugSidxRangeBytes,
+  bodyReads: debugSidxBodyReads,
+  bodyBytes: debugSidxBodyBytes,
+  metaBytes: _metaCacheBytes,
+  scratchBytes: SidxSegmentReader._scanScratch?.length ?? 0,
+  readers: _readerCache.length,
+);

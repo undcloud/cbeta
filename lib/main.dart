@@ -67,13 +67,27 @@ Future<void> main() async {
   if (kDebugMode) {
     // 建置/佈局例外會走 FlutterError，不經過 SEARCH_DIAG；這裡補一行統一前綴，
     // 讓 adb logcat 只需過濾一個標記就能同時看到搜尋狀態與框架錯誤。
+    var overflowDetailsLogged = 0;
     FlutterError.onError = (details) {
+      final message = details.exceptionAsString();
       AppLog.error(
-        '[flutter-error] ${details.exceptionAsString()}',
+        '[flutter-error] $message',
         details.exception,
         details.stack,
       );
-      debugPrint('SEARCH_DIAG flutter-error ${details.exceptionAsString()}');
+      debugPrint('SEARCH_DIAG flutter-error $message');
+      // RenderFlex 溢出只報「某處溢出」，沒有 widget 鏈就找不到來源；
+      // 每場除錯只留前兩筆完整診斷（截斷 3000 字），避免灌爆 app.log。
+      if (message.contains('overflowed by') && overflowDetailsLogged < 2) {
+        overflowDetailsLogged++;
+        final detail = details.toString();
+        AppLog.error(
+          '[flutter-error:detail] '
+          '${detail.length > 3000 ? detail.substring(0, 3000) : detail}',
+          details.exception,
+          details.stack,
+        );
+      }
       FlutterError.presentError(details);
     };
   }

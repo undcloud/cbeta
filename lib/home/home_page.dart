@@ -15,6 +15,7 @@ import '../search/conversion.dart';
 import '../search/goto.dart';
 import '../search/history.dart';
 import '../search/offline_preference.dart';
+import '../search/passage_resolver.dart';
 import '../common/app_lifecycle.dart';
 import '../common/app_log.dart';
 import '../common/cbeta_http_client.dart';
@@ -28,7 +29,6 @@ import '../dictionary/dictionary_sticky_headers.dart';
 import '../reader/reader_page.dart';
 import '../reader/reader_store.dart';
 import '../search/full_text_search_page.dart';
-import '../search/passage_resolver.dart';
 import '../search/search_api.dart';
 import '../settings/display_settings_ui.dart';
 import '../widgets/display_text.dart';
@@ -83,10 +83,30 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   /// 分組結果的快取。分組本身是 O(命中數) 的列表重建,不該在每次
-  /// 全頁重建時重跑;簽名同時捕捉順序與每組命中數,因此就地排序
-  /// 或載入更多都會讓它失效。
+  /// 全頁重建時重跑;列表被換掉時再看簽名,避免每次重建都掃全部結果。
   List<ScriptureSearchResult>? _groupedResultsCache;
-  String _groupedResultsSignature = '';
+  List<ScriptureSearchResult> _groupedResultsSource = const [];
+  String? _groupedResultsSignature;
+
+  /// 離線結果快照降頻寫入：只在掃完或距上次 ≥2 秒時 remember。
+  DateTime? _lastOfflineSnapshotAt;
+
+  /// 顯示設定連續變更停止後跑一次 g1，分離排版快取與 Dart 堆。
+  Timer? _settingsHeapProbeTimer;
+  int _settingsHeapProbeBudget = 3;
+
+  /// 掃描完成後讓 worker 只多活幾秒（留給立即展開卡片），之後釋放並 purge。
+  Timer? _poolReleaseTimer;
+  Timer? _poolPurgeTimer;
+  Timer? _poolReclaimTimer;
+  Timer? _overlayProbeTimer;
+
+  /// 已完成的掃描輪數；前 3 輪與之後每 5 輪各打一次 post-scan 探針，
+  /// 用來看重複搜尋時 worker 堆高水位的走向（全量 GC 很貴，只能抽樣）。
+  int _finishedScanCount = 0;
+
+  /// 同一輪掃描的 finished 會發布多次，探針與計數只算第一次。
+  bool _scanFinishHandled = false;
 
   /// 自動載入更多但沒有任何進展時停住,避免捲動事件每幀重複觸發掃描。
   bool _scrollLoadMoreHalted = false;
@@ -130,6 +150,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   static const Duration _offlinePublishInterval = Duration(milliseconds: 300);
   Timer? _offlinePublishTimer;
   OfflineScanProgress? _pendingOfflineProgress;
+  DateTime? _lastOfflinePublishAt;
+
+  /// 掃描中途的進度只通知正文結果分區重建。
+  ///
+  /// 每 300ms 一次的全頁 setState 會連帶重建經目與字典兩個靜止分區
+  /// （約 130 張卡、每張都要重排一次 Text）；把會變的那一段單獨掛在
+  /// 這個 notifier 上，外觀不變，但少做那份白工。
+  final ValueNotifier<int> _offlineResultsTick = ValueNotifier<int>(0);
 
   /// 聯網模式連不上伺服器時的提示；[connectionFailureHasLocal] 決定是否
   /// 提供「改用離線搜尋」。離線模式下一卷都沒有時用 [offlineVolumesMissing]。
@@ -173,6 +201,49 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   void _releaseOfflineScanPool() {
     if (_indexUpdate.isActive) return;
     releaseSharedOfflineScanPool();
+  }
+
+  /// 掃描結束後不必讓四個 worker 的高水位一直掛著。
+  ///
+  /// 留 3 秒給使用者點開結果卡（展開還在跑就跳過，下一輪再收）；之後
+  /// 殺 isolate 並請 scudo 把空白頁還給系統。下一次搜尋本來就會重建池，
+  /// 所以提前釋放不增加成本，只把「看結果」這段時間的常駐記憶體還回去。
+  void _schedulePoolReleaseAfterScan() {
+    if (_poolReleaseTimer?.isActive ?? false) return;
+    _poolReleaseTimer = Timer(const Duration(seconds: 3), () {
+      _poolReleaseTimer = null;
+      if (!mounted) return;
+      final session = offlineSearchSession;
+      if (session == null || !session.finished) return;
+      if (_expandingOfflineWorks.isNotEmpty) {
+        // 展開還在跑就再等一輪。直接放棄的話，使用者每搜完就點開卡片，
+        // 池會一路活到下一次搜尋或離開頁面——二十連搜實測閒置 RSS 多背
+        // 1.3GB，開啟閱讀器拆池後才掉回 750MB。
+        _schedulePoolReleaseAfterScan();
+        return;
+      }
+      _releaseOfflineScanPool();
+      _poolPurgeTimer?.cancel();
+      _poolPurgeTimer = Timer(const Duration(seconds: 1), () {
+        _poolPurgeTimer = null;
+        // 拆池後的原始水位：post-scan 是池還活著時拍的，這一行才看得出
+        // 四個 worker 的 isolate 解體後真正還了多少。
+        AppLog.opWithRss('pool.released');
+        AppLog.trimNativeMemory();
+        // 前 3 輪與之後每 5 輪補一次 isolate 視角的採樣（含逐 worker 堆）。
+        if (_finishedScanCount <= 3 || _finishedScanCount % 5 == 0) {
+          unawaited(AppLog.debugHeapProfile('post-release'));
+        }
+        // isolate 被 kill 後，VM 與 allocator 不會立刻把頁還給系統；這裡再
+        // 補一個 15 秒後的便宜樣本，回答「高水位多久才真正落回去」。
+        _poolReclaimTimer?.cancel();
+        _poolReclaimTimer = Timer(const Duration(seconds: 15), () {
+          _poolReclaimTimer = null;
+          if (!mounted) return;
+          AppLog.opWithRss('pool.reclaimed');
+        });
+      });
+    });
   }
 
   @override
@@ -265,7 +336,28 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         _offlineScanHaltedByOverlay = true;
         session.pause();
       }
-      _releaseOfflineScanPool();
+      if (kDebugMode && maybeSharedOfflineScanPool() != null) {
+        // 拆池前先量：二十連搜後這一刻 RSS 約 2.1GB，拆池後掉到 750MB～1.2GB，
+        // 差額到底在 worker 堆還是 scudo，這兩個探針直接給答案。
+        unawaited(
+          AppLog.debugHeapProfile(
+            'pre-overlay-release',
+            purge: false,
+            gcAll: true,
+          ).whenComplete(() {
+            _releaseOfflineScanPool();
+            _overlayProbeTimer?.cancel();
+            _overlayProbeTimer = Timer(const Duration(seconds: 2), () {
+              _overlayProbeTimer = null;
+              unawaited(
+                AppLog.debugHeapProfile('post-overlay-release', purge: true),
+              );
+            });
+          }),
+        );
+      } else {
+        _releaseOfflineScanPool();
+      }
       return;
     }
     if (animation.status != AnimationStatus.dismissed) return;
@@ -737,8 +829,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   void _onDisplaySettingsChanged() {
-    AppLog.op('settings.display');
     if (mounted) setState(() {});
+    if (!kDebugMode || _settingsHeapProbeBudget <= 0) return;
+    _settingsHeapProbeTimer?.cancel();
+    _settingsHeapProbeTimer = Timer(const Duration(seconds: 3), () {
+      _settingsHeapProbeBudget--;
+      unawaited(AppLog.debugHeapProfile('post-settings', purge: false));
+    });
   }
 
   Future<void> _loadHomeSections() async {
@@ -1119,7 +1216,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
           totalFound = cached.totalFound;
           totalTermHits = cached.totalTermHits;
           hasMore = cached.hasMore;
-          _prioritizeSearchResultsByCatalog();
         });
       }
       _scheduleServerSlowHint(token);
@@ -1146,7 +1242,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         hasMore = batch.hasMore;
         offlineScannedVolumes = 0;
         offlineTotalVolumes = 0;
-        _prioritizeSearchResultsByCatalog();
         FullTextSearchCache.remember(
           query,
           offline: false,
@@ -1205,6 +1300,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         'catalog=${catalogSearchResults.length} pending=$isKeywordSearchPending '
         'loading=$isLoading error=${keywordSearchError ?? ''}',
       );
+      AppLog.tickLater('search.keyword', note: 'q=$query');
       if (mounted && token == requestToken) {
         setState(() {
           isKeywordSearchPending = false;
@@ -1251,7 +1347,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         catalogSearchSucceeded = true;
         catalogSearchError = null;
         catalogSearchResults = matches;
-        _prioritizeSearchResultsByCatalog();
         isLoading =
             results.isEmpty && matches.isEmpty && isKeywordSearchPending;
         _updateCombinedSearchError();
@@ -1261,6 +1356,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         'catalog finally results=${catalogSearchResults.length} '
         'loading=$isLoading elapsed=${watch.elapsedMilliseconds}ms',
       );
+      AppLog.tickLater('search.catalog', note: 'q=$query');
       // 本地查不到也要清掉 pending：部分失敗的警告與 isLoading 都要等兩個
       // pending 都結束後才會更新，卡在 true 會讓全文逾時完全不被顯示。
       if (mounted && token == requestToken) {
@@ -1328,6 +1424,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         'error=${dictionarySearchError ?? ''} '
         'elapsed=${watch.elapsedMilliseconds}ms',
       );
+      AppLog.tickLater('search.dict', note: 'q=$query');
     }
   }
 
@@ -1374,9 +1471,20 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   void _stopOfflineScan() {
+    _poolReleaseTimer?.cancel();
+    _poolReleaseTimer = null;
+    _poolPurgeTimer?.cancel();
+    _poolPurgeTimer = null;
+    _poolReclaimTimer?.cancel();
+    _poolReclaimTimer = null;
+    _overlayProbeTimer?.cancel();
+    _overlayProbeTimer = null;
+    _scanFinishHandled = false;
     _offlinePublishTimer?.cancel();
     _offlinePublishTimer = null;
     _pendingOfflineProgress = null;
+    _lastOfflinePublishAt = null;
+    _lastOfflineSnapshotAt = null;
     _expandingOfflineWorks.clear();
     _offlineScanPausedByUser = false;
     _offlineScanPausedByLifecycle = false;
@@ -1387,6 +1495,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       session.progress.removeListener(_onOfflineScanProgress);
       session.dispose();
     }
+    // worker isolate 的堆在掃描與展開中會長到數百 MB，VM 不會把頁還給系統；
+    // 常駐池若跨查詢沿用，高水位會一路疊加（二十連搜實測峰值由 1.2GB 爬到
+    // 2.7GB）。新查詢重新拉起 worker 的冷啟動約 0.2 秒，換回單趟掃描的量級。
+    // 拆池前的原生拆分：和下一輪 `pool.released`／`pool.reclaimed` 對照，
+    // 就能把「每查詢累積的主 isolate 原生記憶」與「池自己的高水位」分開。
+    AppLog.opWithRss('pool.teardown');
+    _releaseOfflineScanPool();
   }
 
   void _toggleOfflineScan() {
@@ -1457,6 +1572,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         // 展開失敗就維持在「只有行號」的狀態，使用者可以再點一次。
       } finally {
         _expandingOfflineWorks.remove(work);
+        final current = offlineSearchSession;
+        if (mounted &&
+            _expandingOfflineWorks.isEmpty &&
+            current != null &&
+            current.finished) {
+          _schedulePoolReleaseAfterScan();
+        }
       }
     }());
   }
@@ -1464,10 +1586,24 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   void _onOfflineScanProgress() {
     final session = offlineSearchSession;
     if (session == null) return;
-    _pendingOfflineProgress = session.current;
+    final progress = session.current;
+    _pendingOfflineProgress = progress;
     if (_offlinePublishTimer?.isActive ?? false) return;
-    _flushOfflineScan();
-    _offlinePublishTimer = Timer(_offlinePublishInterval, _flushOfflineScan);
+    final last = _lastOfflinePublishAt;
+    final elapsed = last == null
+        ? _offlinePublishInterval
+        : DateTime.now().difference(last);
+    if (progress.finished || elapsed >= _offlinePublishInterval) {
+      _flushOfflineScan();
+      _offlinePublishTimer = Timer(_offlinePublishInterval, _flushOfflineScan);
+    } else {
+      // 定時器剛發完、緊接的下一筆進度事件原本會立刻再發一次，實際變成
+      // 約 6 次/秒；補足剩餘間隔再發，才真的是「最多每 300ms 一次」。
+      _offlinePublishTimer = Timer(
+        _offlinePublishInterval - elapsed,
+        _flushOfflineScan,
+      );
+    }
   }
 
   void _flushOfflineScan() {
@@ -1476,6 +1612,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     final progress = _pendingOfflineProgress;
     _pendingOfflineProgress = null;
     if (progress == null) return;
+    _lastOfflinePublishAt = DateTime.now();
     _publishOfflineScan(progress);
   }
 
@@ -1492,7 +1629,23 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _pendingOfflineProgress = progress;
       return;
     }
-    setState(() {
+    if (progress.finished) {
+      if (!_scanFinishHandled) {
+        _scanFinishHandled = true;
+        _finishedScanCount++;
+        // 前 3 輪與之後每 5 輪採樣一次：二十連搜的 RSS 地板會一輪輪往上，
+        // 有了每隔幾輪的 worker 堆，才能看出是高水位疊加還是真活物件。
+        if (_finishedScanCount <= 3 || _finishedScanCount % 5 == 0) {
+          // 趁 worker 還活著採樣：池一釋放，四個 isolate 的堆就看不到了。
+          unawaited(
+            AppLog.debugHeapProfile('post-scan', purge: false, gcAll: true),
+          );
+        }
+      }
+      _schedulePoolReleaseAfterScan();
+    }
+    final firstPublish = !offlineSearchActive || isLoading;
+    void applyProgress() {
       offlineSearchActive = true;
       offlineVolumesMissing = false;
       connectionFailurePrompt = false;
@@ -1508,7 +1661,25 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       hasMore = !progress.finished;
       offlineScannedVolumes = progress.scannedVolumes;
       offlineTotalVolumes = progress.totalVolumes;
-      _prioritizeSearchResultsByCatalog();
+    }
+
+    if (firstPublish || progress.finished) {
+      // 第一次從「載入中」切到結果頁、以及掃完收尾，才需要動整頁結構。
+      setState(applyProgress);
+    } else {
+      // 掃描中途只重畫進度行與正文結果卡；經目／字典分區不在這條通知上。
+      applyProgress();
+      _offlineResultsTick.value++;
+    }
+
+    // 每 300ms 發布一次，快照只留最近幾份；中途的 publish 不必每次都
+    // 生成一份 4000+ 結果的不可變副本。
+    final snapshotNow = DateTime.now();
+    final lastSnapshot = _lastOfflineSnapshotAt;
+    if (progress.finished ||
+        lastSnapshot == null ||
+        snapshotNow.difference(lastSnapshot) >= const Duration(seconds: 2)) {
+      _lastOfflineSnapshotAt = snapshotNow;
       FullTextSearchCache.remember(
         submittedQuery,
         offline: true,
@@ -1518,7 +1689,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         totalTermHits: totalTermHits,
         hasMore: hasMore,
       );
-    });
+    }
   }
 
   void _updateCombinedSearchError() {
@@ -1542,30 +1713,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         catalogSearchError!,
     ];
     return failures.isEmpty ? null : '部分搜尋來源無法使用：${failures.join('；')}';
-  }
-
-  void _prioritizeSearchResultsByCatalog() {
-    if (catalogSearchResults.isEmpty || results.length < 2) return;
-    final priority = <String, int>{};
-    for (var index = 0; index < catalogSearchResults.length; index++) {
-      final work = catalogResultWorkId(catalogSearchResults[index]);
-      if (work.isNotEmpty) priority.putIfAbsent(work, () => index);
-    }
-    final fallback = priority.length;
-    // work id 每筆只解析一次,而不是每次比較都解析一次。
-    final keyed = [
-      for (var index = 0; index < results.length; index++)
-        (
-          result: results[index],
-          rank: priority[searchResultWorkId(results[index])] ?? fallback,
-          index: index,
-        ),
-    ];
-    keyed.sort((left, right) {
-      final byRank = left.rank.compareTo(right.rank);
-      return byRank != 0 ? byRank : left.index.compareTo(right.index);
-    });
-    results = [for (final item in keyed) item.result];
   }
 
   Future<void> _openGotoSearch(String input, int token) async {
@@ -1631,7 +1778,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         totalTermHits = batch.totalTermHits;
         hasMore = batch.hasMore;
         isLoadingMore = false;
-        _prioritizeSearchResultsByCatalog();
         FullTextSearchCache.remember(
           submittedQuery,
           offline: false,
@@ -1735,10 +1881,12 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     offlineModeListenable.removeListener(_onOfflineModeChanged);
     _indexUpdate.removeListener(_onIndexUpdateChanged);
     _serverSlowTimer?.cancel();
+    _settingsHeapProbeTimer?.cancel();
     _ownRoute?.secondaryAnimation?.removeListener(_onRouteTransitionChanged);
     _stopOfflineScan();
     _releaseOfflineScanPool();
     searchController.dispose();
+    _offlineResultsTick.dispose();
     resultsScrollController
       ..removeListener(_onResultsScroll)
       ..dispose();
@@ -1855,6 +2003,8 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       ),
     );
     if (mounted) await _loadHomeSections();
+    // 閱讀器整頁卸載後再取樣：翻完一卷退出時，整卷解析結果是否真的還回來。
+    AppLog.tickLater('read.close', delayMs: 1200);
   }
 
   Future<void> _openHistoryItem(ReaderBookmark bookmark) =>
@@ -2135,9 +2285,16 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _searchLog('building dictionary section');
     slivers.addAll(_buildDictionarySectionSlivers(context));
 
-    // 关键词分区：使用 sticky header
+    // 关键词分区：使用 sticky header。掃描中途的進度只驅動這一段重建，
+    // 上面兩個靜止分區（經目／字典）不隨每 300ms 的 publish 重排。
     _searchLog('building keyword section');
-    slivers.addAll(_buildKeywordSectionSlivers(context));
+    slivers.add(
+      ValueListenableBuilder<int>(
+        valueListenable: _offlineResultsTick,
+        builder: (context, _, _) =>
+            SliverMainAxisGroup(slivers: _buildKeywordSectionSlivers(context)),
+      ),
+    );
 
     _searchLog('sections built count=${slivers.length}');
     return slivers;
@@ -2555,6 +2712,20 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   }
 
   List<ScriptureSearchResult> _groupedSearchResults() {
+    final cached = _groupedResultsCache;
+    if (cached != null && identical(results, _groupedResultsSource)) {
+      return cached;
+    }
+    // 離線結果由掃描會話直接按作品產生，一部經一筆；不必為它們掃全表
+    // 拼一份位置簽名（4800 部經每次發布約 80KB 字串垃圾）。
+    if (offlineSearchActive) {
+      _groupedResultsCache = results;
+      _groupedResultsSource = results;
+      // 簽名留空（null）而不是空字串：線上清空搜尋的簽名也是 ''，
+      // 兩者相等會把上一輪離線結果當成同一份而畫回去。
+      _groupedResultsSignature = null;
+      return results;
+    }
     final signature = StringBuffer();
     for (final result in results) {
       signature
@@ -2568,10 +2739,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         ..write('|');
     }
     final text = signature.toString();
-    final cached = _groupedResultsCache;
-    if (cached != null && text == _groupedResultsSignature) return cached;
+    if (cached != null && text == _groupedResultsSignature) {
+      _groupedResultsSource = results;
+      return cached;
+    }
     final grouped = groupResultsByWork(results);
     _groupedResultsCache = grouped;
+    _groupedResultsSource = results;
     _groupedResultsSignature = text;
     return grouped;
   }

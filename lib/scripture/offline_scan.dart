@@ -78,6 +78,8 @@ class OfflineScanOutcome {
     this.hitVolumes = 0,
     this.builtIndexes = 0,
     this.missingIndexes = 0,
+    this.debugReadBytes = 0,
+    this.debugStats = '',
   });
 
   final List<OfflineWorkGroup> groups;
@@ -93,6 +95,12 @@ class OfflineScanOutcome {
   /// 掃完仍沒有可信索引的卷數（重建失敗／拿不到段鎖）。大於 0 時不能
   /// 把「經卷世代」記成已驗證。
   final int missingIndexes;
+
+  /// 這批 worker 實際讀了多少位元組（debug 才統計），用來把掃描峰值歸因到 I/O。
+  final int debugReadBytes;
+
+  /// 每個 worker 的讀取次數/位元組與快取實際佔用，debug 才填。
+  final String debugStats;
 
   static const OfflineScanOutcome empty = OfflineScanOutcome(
     groups: [],
@@ -146,6 +154,31 @@ Future<OfflineScanOutcome> runOfflineScanInline(
   shouldAbort: shouldAbort,
 );
 
+typedef _ScanStats = ({
+  int rangeReads,
+  int rangeBytes,
+  int bodyReads,
+  int bodyBytes,
+  int metaBytes,
+  int scratchBytes,
+  int readers,
+});
+
+/// 把一次掃描命令的 I/O 與快取佔用壓成一行，隨結果回主 isolate。
+///
+/// RSS 分不出「讀太多」還是「快取留太多」；這行直接給出每個 worker
+/// 這批讀了幾次區塊、多少位元組，以及命令結束時段清單／掃描緩衝大小。
+String _formatScanDebugStats(_ScanStats start, _ScanStats end) {
+  final now = end;
+  String mb(int bytes) => (bytes / (1024 * 1024)).toStringAsFixed(1);
+  return 'rr=${now.rangeReads - start.rangeReads}'
+      ' rb=${mb(now.rangeBytes - start.rangeBytes)}'
+      ' br=${now.bodyReads - start.bodyReads}'
+      ' bb=${mb(now.bodyBytes - start.bodyBytes)}'
+      ' meta=${mb(now.metaBytes)} scratch=${mb(now.scratchBytes)}'
+      ' rd=${now.readers}';
+}
+
 Future<OfflineScanOutcome> _runOfflineScan(
   OfflineScanRequest request, {
   required bool yieldBetweenVolumes,
@@ -156,6 +189,7 @@ Future<OfflineScanOutcome> _runOfflineScan(
   if (pattern.isBlank || request.targets.isEmpty) {
     return OfflineScanOutcome.empty;
   }
+  final statsAtStart = kDebugMode ? debugSidxScanStats() : null;
   final segmentStore = _segmentStoreFor(
     request.targets,
     blockingIo: blockingIo,
@@ -188,18 +222,21 @@ Future<OfflineScanOutcome> _runOfflineScan(
     SidxSegmentReader? reader;
     SidxSegmentWriter? writer;
     SidxSegmentMeta? meta;
+    var prefetched = const <String, SidxVolumeScanFacts>{};
     try {
       if (group.hasPaths) {
         meta = await segmentStore.readMeta(group.segmentId);
         if (meta != null) {
           reader ??= await segmentStore.openReader(group.segmentId);
-          // 字集判定過了、且不在記憶體裡的卷才值得先讀；同段夠密時一次區塊讀
-          // 取代逐卷兩萬次小讀。戳記在迴圈裡仍會再驗一次，這裡多讀到過期卷
-          // 只是浪費，不會用錯資料。
-          await reader?.prefetchVolumes([
-            for (final index in group.indexes)
-              ?_prefetchEntry(meta, targets[index], pattern.slots),
-          ]);
+          // 字集判定過了才值得先讀；同段夠密時一次區塊讀取代逐卷兩萬次
+          // 小讀，並把掃描結果直接帶回來。戳記在迴圈裡仍會再驗一次，
+          // 這裡多讀到過期卷只是浪費，不會用錯資料。
+          prefetched =
+              await reader?.prefetchScan([
+                for (final index in group.indexes)
+                  ?_prefetchEntry(meta, targets[index], pattern.slots),
+              ], pattern) ??
+              const {};
         }
       }
       for (final index in group.indexes) {
@@ -229,6 +266,7 @@ Future<OfflineScanOutcome> _runOfflineScan(
         SidxSearchVolume? volume;
         SidxVolume? persistable;
         var fromLegacy = false;
+        SidxVolumeScanFacts? facts;
         if (entry != null && entry.sourceStamp == stamp) {
           indexed = true;
           if (entry.canSkipSlots(pattern.slots)) {
@@ -236,9 +274,10 @@ Future<OfflineScanOutcome> _runOfflineScan(
             continue;
           }
           reader ??= await segmentStore.openReader(group.segmentId);
-          volume = await reader?.readVolume(entry);
+          facts = prefetched[entry.key];
+          facts ??= await reader?.scanVolume(entry, pattern);
         }
-        if (volume == null) {
+        if (facts == null) {
           if (target.path.isNotEmpty) {
             // 舊版一卷一檔的索引先拿來用，省掉一次 HTML 解析；成功寫進段後
             // 再刪除，讓升級不必重掃整藏。
@@ -291,19 +330,30 @@ Future<OfflineScanOutcome> _runOfflineScan(
         }
         if (!indexed) missing += 1;
         scanned++;
-        final loaded = volume;
+        final resolved = facts;
+        if (resolved != null) {
+          // 段檔路徑已在 worker 內用區塊緩衝掃完，這裡只搬摘要回主 isolate。
+          final matches = resolved.matches;
+          if (matches == 0) continue;
+          termHits += matches;
+          hitVolumes += 1;
+          hitCountsByTarget[index] = matches;
+          hitsByTarget[index] = [
+            OfflineHit(juan: target.juan, linehead: resolved.linehead),
+          ];
+          titlesByTarget[index] = resolved.title;
+          continue;
+        }
+        final loaded = volume!;
         // 第一階段只需要「這一卷有沒有命中、有幾處」；行號留第一處即可，
         // 展開摘要時會用 HTML 重新定位。常用字每卷幾十處，逐處配置命中
         // 會讓全藏掃描產生上百萬個物件。
-        var matches = 0;
-        var linehead = '';
-        scanNormMatches(loaded.bytes, pattern, (match) {
-          if (matches == 0) {
-            linehead = loaded.lineheadAt(match.byteStart) ?? '';
-          }
-          matches += 1;
-        });
+        final tally = countNormMatches(loaded.bytes, pattern);
+        final matches = tally.count;
         if (matches == 0) continue;
+        final linehead = tally.firstStart < 0
+            ? ''
+            : loaded.lineheadAt(tally.firstStart) ?? '';
         termHits += matches;
         hitVolumes += 1;
         hitCountsByTarget[index] = matches;
@@ -329,6 +379,7 @@ Future<OfflineScanOutcome> _runOfflineScan(
     mergedCounts[work] = (mergedCounts[work] ?? 0) + hitCountsByTarget[index];
     titles.putIfAbsent(work, () => titlesByTarget[index] ?? work);
   }
+  final statsAtEnd = statsAtStart == null ? null : debugSidxScanStats();
   return OfflineScanOutcome(
     groups: [
       for (final entry in merged.entries)
@@ -344,6 +395,13 @@ Future<OfflineScanOutcome> _runOfflineScan(
     hitVolumes: hitVolumes,
     builtIndexes: built,
     missingIndexes: missing,
+    debugReadBytes: (statsAtStart == null || statsAtEnd == null)
+        ? 0
+        : (statsAtEnd.rangeBytes - statsAtStart.rangeBytes) +
+              (statsAtEnd.bodyBytes - statsAtStart.bodyBytes),
+    debugStats: (statsAtStart == null || statsAtEnd == null)
+        ? ''
+        : _formatScanDebugStats(statsAtStart, statsAtEnd),
   );
 }
 
@@ -659,8 +717,10 @@ Future<List<ScripturePassage>> expandOfflineWork({
     targets: targets,
     availableJuans: availableJuans,
   );
+  // 只用已經活著的池：掃描結束後池會被釋放，若為了展開一部經又 spawn
+  // 四個 isolate，等於把剛還回去的記憶體立刻拿回來。沒有池就退回主 isolate。
   final pool = offlineScanSupportsIsolate() && targets.first.path.isNotEmpty
-      ? sharedOfflineScanPool()
+      ? maybeSharedOfflineScanPool()
       : null;
   if (pool == null) {
     return runOfflineExpandInline(request, shouldAbort: shouldAbort);
@@ -1012,10 +1072,13 @@ class OfflineScanSession {
       ValueNotifier<OfflineScanProgress>(const OfflineScanProgress());
   final Map<String, _MergedWork> _merged = {};
 
+  /// 結果按經號排序；新作品插入時就維持順序，每次發布不必再排 4800 部。
+  final List<String> _orderedWorks = [];
+
   /// 每塊都重建結果要重排兩萬部經、配置兩萬個結果物件；畫面本來就每
   /// 300 ms 才發布一次，這裡再限流一次，掃描期間只保留少數幾次重建。
   final Stopwatch _rebuildClock = Stopwatch()..start();
-  static const int _rebuildIntervalMicros = 120000;
+  static const int _rebuildIntervalMicros = 300000;
 
   List<ScriptureVolumeRef>? _refs;
   Map<String, List<int>> _juansByWork = const {};
@@ -1026,6 +1089,8 @@ class OfflineScanSession {
   int _hitVolumes = 0;
   int _batchVolumes = 0;
   int _missingIndexes = 0;
+  int _debugReadBytes = 0;
+  String _debugWorkerStats = '';
   Directory? _volumesDirectory;
   int? _generationAtStart;
   bool _usesPool = false;
@@ -1125,14 +1190,23 @@ class OfflineScanSession {
     if (_cursor >= refs.length) {
       _finished = true;
       _rebuildResults();
+      // 先把最終進度發出去，再做世代驗證的 I/O：`finished` 一旦可見，
+      // 監聽者拿到的就該是最終的 scanned/results，不能還停在上一塊。
+      _notify();
       await _markIndexesVerifiedIfSafe();
       if (kDebugMode) {
         debugPrint(
           'SEARCH_DIAG offline chunk scanned=$_cursor/${refs.length} '
           'results=${_results.length} hits=$_termHits '
-          'missingIndexes=$_missingIndexes',
+          'missingIndexes=$_missingIndexes '
+          'read=${(_debugReadBytes / (1024 * 1024)).toStringAsFixed(0)}MB',
         );
+        if (_debugWorkerStats.isNotEmpty) {
+          // 每個 worker 這批的讀取量與命令結束時的段清單／掃描緩衝大小。
+          debugPrint('SEARCH_DIAG offline workers $_debugWorkerStats');
+        }
       }
+      return true;
     }
     _notify();
     return true;
@@ -1191,11 +1265,17 @@ class OfflineScanSession {
     _termHits += outcome.termHits;
     _hitVolumes += outcome.hitVolumes;
     _missingIndexes += outcome.missingIndexes;
+    _debugReadBytes += outcome.debugReadBytes;
+    if (outcome.debugStats.isNotEmpty) {
+      _debugWorkerStats = outcome.debugStats;
+    }
     for (final group in outcome.groups) {
-      final bucket = _merged.putIfAbsent(
-        group.work,
-        () => _MergedWork(group.title),
-      );
+      var bucket = _merged[group.work];
+      if (bucket == null) {
+        bucket = _MergedWork(group.title);
+        _merged[group.work] = bucket;
+        _insertOrderedWork(group.work);
+      }
       bucket.hits.addAll(group.hits);
       bucket.hitCount += group.hitCount;
     }
@@ -1206,6 +1286,20 @@ class OfflineScanSession {
         ..reset()
         ..start();
     }
+  }
+
+  void _insertOrderedWork(String work) {
+    var low = 0;
+    var high = _orderedWorks.length;
+    while (low < high) {
+      final middle = (low + high) >> 1;
+      if (_orderedWorks[middle].compareTo(work) < 0) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    _orderedWorks.insert(low, work);
   }
 
   /// 第二階段展開完成後，用可讀摘要取代同一部經的待展開命中。
@@ -1221,29 +1315,12 @@ class OfflineScanSession {
   }
 
   void _rebuildResults() {
-    // 段式索引按段分組後，命中順序不再等於作品順序；結果仍按經號排，
-    // 分頁與「第 N 部之後」的行為才和以前一致。
-    final entries = _merged.entries.toList()
-      ..sort((left, right) => left.key.compareTo(right.key));
+    // 作品鍵插入時就保持經號順序；每部經的結果物件也快取在 _MergedWork，
+    // 只有命中數或展開內容變了才重建。掃描期間每 300ms 發布一次，這樣
+    // 不必反覆配置數千個結果與字串。
     _results = [
-      for (final entry in entries)
-        ScriptureSearchResult(
-          title: '${entry.key} ${entry.value.title}'.trim(),
-          description: '離線經文 · 命中 ${entry.value.hitCount} 處',
-          passages: entry.value.passages,
-          workId: entry.key,
-          // 命中清單會隨掃描增長；發布的是同一個清單，避免每塊複製整部經的命中。
-          pendingHits: _pendingFor(entry.value),
-          hitCount: entry.value.hitCount,
-        ),
+      for (final work in _orderedWorks) _merged[work]!.resultFor(work),
     ];
-  }
-
-  static List<OfflineHit> _pendingFor(_MergedWork work) {
-    final expanded = work.expandedHits;
-    if (expanded == 0) return work.hits;
-    final rest = work.hits.length - expanded;
-    return rest <= 0 ? const [] : work.hits.sublist(expanded);
   }
 
   /// 塊大小跟隨預算：省下來的掃描時間直接換成更少的塊次數。
@@ -1282,6 +1359,15 @@ class OfflineScanSession {
     _disposed = true;
     _generation++;
     _scanning = false;
+    // 命中與結果的物件圖可達百 MB 級；新查詢會不斷建會話，
+    // 不能只靠 GC 在下一輪掃描前把它們收掉。
+    _merged.clear();
+    _orderedWorks.clear();
+    _results = const [];
+    _refs = null;
+    _juansByWork = const {};
+    _slotCandidates = const [];
+    _progress.value = const OfflineScanProgress();
     _progress.dispose();
   }
 
@@ -1325,6 +1411,44 @@ class _MergedWork {
   int hitCount = 0;
   List<ScripturePassage> passages = const [];
   int expandedHits = 0;
+
+  ScriptureSearchResult? _result;
+  int _resultHits = -1;
+  int _resultHitCount = -1;
+  int _resultExpanded = -1;
+  List<ScripturePassage>? _resultPassages;
+
+  ScriptureSearchResult resultFor(String work) {
+    final cached = _result;
+    if (cached != null &&
+        _resultHits == hits.length &&
+        _resultHitCount == hitCount &&
+        _resultExpanded == expandedHits &&
+        identical(_resultPassages, passages)) {
+      return cached;
+    }
+    final built = ScriptureSearchResult(
+      title: '$work $title'.trim(),
+      description: '離線經文 · 命中 $hitCount 處',
+      passages: passages,
+      workId: work,
+      // 命中清單會隨掃描增長；發布的是同一個清單，避免每塊複製整部經的命中。
+      pendingHits: _pendingHits(),
+      hitCount: hitCount,
+    );
+    _result = built;
+    _resultHits = hits.length;
+    _resultHitCount = hitCount;
+    _resultExpanded = expandedHits;
+    _resultPassages = passages;
+    return built;
+  }
+
+  List<OfflineHit> _pendingHits() {
+    if (expandedHits == 0) return hits;
+    final rest = hits.length - expandedHits;
+    return rest <= 0 ? const [] : hits.sublist(expandedHits);
+  }
 }
 
 const int _commandScan = 1;
@@ -1333,12 +1457,22 @@ const int _commandExpand = 3;
 
 OfflineScanPool? _sharedScanPool;
 
+/// debug：worker isolate 冷啟動次數與累計耗時。
+///
+/// 每次換字都拆池、下一趟重拉四個 worker；掃描的 I/O 只有十幾 MB，若
+/// 冷啟動累計到幾百毫秒，代表「每查詢重建池」本身就是筆該量的成本。
+int debugWorkerSpawns = 0;
+int debugWorkerSpawnMicros = 0;
+
 /// 跨搜尋會話重用常駐 worker 池。
 ///
 /// 每次換字／重送搜尋都會 dispose 舊會話並建會話；若池跟著會話生死，
 /// 一次點擊要殺四個 isolate 再生四個，重生成本比掃描本身還大。
 OfflineScanPool sharedOfflineScanPool() =>
     _sharedScanPool ??= OfflineScanPool();
+
+/// 只取目前已存在的池，不為了小工作重建 worker。
+OfflineScanPool? maybeSharedOfflineScanPool() => _sharedScanPool;
 
 /// 離開搜尋頁時釋放常駐池；下次搜尋會重新拉起 worker。
 void releaseSharedOfflineScanPool() {
@@ -1425,6 +1559,8 @@ class OfflineScanPool {
     var scanned = 0;
     var built = 0;
     var missing = 0;
+    var debugReadBytes = 0;
+    final debugStats = <String>[];
     final groups = <OfflineWorkGroup>[];
     for (final outcome in await Future.wait(futures)) {
       termHits += outcome.termHits;
@@ -1432,6 +1568,8 @@ class OfflineScanPool {
       scanned += outcome.scannedVolumes;
       built += outcome.builtIndexes;
       missing += outcome.missingIndexes;
+      debugReadBytes += outcome.debugReadBytes;
+      if (outcome.debugStats.isNotEmpty) debugStats.add(outcome.debugStats);
       groups.addAll(outcome.groups);
     }
     return OfflineScanOutcome(
@@ -1441,6 +1579,8 @@ class OfflineScanPool {
       hitVolumes: hitVolumes,
       builtIndexes: built,
       missingIndexes: missing,
+      debugReadBytes: debugReadBytes,
+      debugStats: debugStats.join(' | '),
     );
   }
 
@@ -1570,6 +1710,7 @@ class OfflineScanPool {
   }
 
   Future<void> _growTo(int count) async {
+    final before = _workers.length;
     while (_workers.length < count && !_disposed) {
       final worker = await _ScanWorker.spawn();
       if (_disposed) {
@@ -1577,6 +1718,12 @@ class OfflineScanPool {
         return;
       }
       _workers.add(worker);
+    }
+    if (kDebugMode && _workers.length > before) {
+      // 新池就緒、尚未派第一批工作：和同輪 `post-scan`／上一輪
+      // `pool.released` 相減，就能把「拉 worker 的原生成本」和「掃描
+      // 本身的 churn」分開，而不是全部算在 worker 頭上。
+      AppLog.opWithRss('pool.ready', note: 'workers=${_workers.length}');
     }
   }
 
@@ -1645,6 +1792,7 @@ class _ScanWorker {
   final Isolate _isolate;
 
   static Future<_ScanWorker> spawn() async {
+    final started = DateTime.now();
     final handshake = ReceivePort();
     final completer = Completer<SendPort>();
     handshake.listen((dynamic message) {
@@ -1656,7 +1804,17 @@ class _ScanWorker {
       handshake.sendPort,
       debugName: 'cbeta-offline-scan',
     );
-    return _ScanWorker(await completer.future, isolate);
+    final port = await completer.future;
+    if (kDebugMode) {
+      debugWorkerSpawns += 1;
+      final micros = DateTime.now().difference(started).inMicroseconds;
+      debugWorkerSpawnMicros += micros;
+      debugPrint(
+        'SEARCH_DIAG offline pool spawn n=$debugWorkerSpawns '
+        'ms=${micros ~/ 1000} totalMs=${debugWorkerSpawnMicros ~/ 1000}',
+      );
+    }
+    return _ScanWorker(port, isolate);
   }
 
   void dispose() {

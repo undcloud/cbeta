@@ -136,6 +136,7 @@ void main() {
 
   test('memory log rotates within a session instead of going silent', () {
     final directory = Directory.systemTemp.createTempSync('app_log_rotate');
+    AppLog.debugSetMemoryCap(64 * 1024);
     AppLog.debugStartMemorySession(directory);
     try {
       final filler = 'x' * 180;
@@ -150,12 +151,43 @@ void main() {
       final current = File(
         '${directory.path}${Platform.pathSeparator}memory.log',
       ).readAsLinesSync();
-      // 2026-11-22 的症狀：超過 256 KB 後靜音，匯入最後 67 秒與 end 列全丟。
+      // 2026-11-22 的症狀：超過額度後靜音，匯入最後 67 秒與 end 列全丟。
       expect(rotated.existsSync(), isTrue, reason: '超過額度要輪替，不是停寫');
-      expect(rotated.lengthSync(), greaterThan(250 * 1024));
+      expect(rotated.lengthSync(), greaterThan(50 * 1024));
       expect(current.first, startsWith('sec,event'));
       expect(current, anyElement(contains(',rotate,')));
       expect(current, anyElement(contains('tail-marker')));
+    } finally {
+      AppLog.debugSetMemoryCap(4 * 1024 * 1024);
+      AppLog.debugCloseMemoryLog();
+      directory.deleteSync(recursive: true);
+    }
+  });
+
+  test('tickLater coalesces bursts per label and keeps labels apart', () async {
+    final directory = Directory.systemTemp.createTempSync('app_log_settle');
+    AppLog.debugStartMemorySession(directory);
+    try {
+      // 字體滑桿一次拖動會連續觸發 update，同一 label 只該留最後一次。
+      AppLog.tickLater('settings.display', note: 'font=20', delayMs: 20);
+      AppLog.tickLater('settings.display', note: 'font=21', delayMs: 20);
+      // 不同 label 各自計時，不能被別的操作吃掉。
+      AppLog.tickLater('search.keyword', note: 'q=test', delayMs: 20);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+
+      final lines = File(
+        '${directory.path}${Platform.pathSeparator}memory.log',
+      ).readAsLinesSync();
+      final settled = lines.where((line) => line.contains(',after.')).toList();
+      expect(settled, hasLength(2), reason: '同一標籤合併、不同標籤各自取樣');
+      expect(
+        settled.singleWhere((l) => l.contains('after.settings.display')),
+        contains('font=21'),
+      );
+      expect(
+        settled.singleWhere((l) => l.contains('after.search.keyword')),
+        contains('q=test'),
+      );
     } finally {
       AppLog.debugCloseMemoryLog();
       directory.deleteSync(recursive: true);

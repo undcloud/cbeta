@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart' hide Text;
 import '../scripture/models.dart';
 import '../search/candidates.dart';
@@ -309,6 +311,18 @@ String resultWorkKey(ScriptureSearchResult result) {
 List<ScriptureSearchResult> groupResultsByWork(
   List<ScriptureSearchResult> results,
 ) {
+  // 離線結果本來就一部經一筆；不必為了「分組」把整份命中清單與結果物件
+  // 再複製一次（掃描每 300ms 發布一次，快路徑省下的是主 isolate 的持續配置）。
+  final seen = <String>{};
+  for (final result in results) {
+    if (!seen.add(resultWorkKey(result))) return _mergeResultsByWork(results);
+  }
+  return results;
+}
+
+List<ScriptureSearchResult> _mergeResultsByWork(
+  List<ScriptureSearchResult> results,
+) {
   final order = <String>[];
   final titles = <String, String>{};
   final descriptions = <String, String>{};
@@ -370,6 +384,45 @@ class WorkStickyHeader extends StatefulWidget {
   State<WorkStickyHeader> createState() => _WorkStickyHeaderState();
 }
 
+const double _headerTitleFontSize = 16;
+const double _headerDescriptionFontSize = 12;
+const double _headerLineHeight = 1.25;
+const double _headerVerticalPadding = 20;
+
+const TextStyle _headerTitleStyle = TextStyle(
+  color: Color(0xFF176B67),
+  fontWeight: FontWeight.w700,
+  fontSize: _headerTitleFontSize,
+  height: _headerLineHeight,
+);
+
+const TextStyle _headerDescriptionStyle = TextStyle(
+  color: Color(0xFF687671),
+  fontSize: _headerDescriptionFontSize,
+  height: _headerLineHeight,
+);
+
+/// 量一次單行文字在目前字型與字級下實際佔的高度。
+///
+/// 收起的 header 只有 minExtent 這麼高，用 fontSize × height 估行高在 CJK
+/// 後備字型上會少算（真機曾溢出 1.1px）；TextPainter 與實際繪製走同一套
+/// 字型量測，直接取段落高度。
+double _measureHeaderLine(BuildContext context, String text, TextStyle style) {
+  final painter = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: DefaultTextStyle.of(context).style.merge(style),
+    ),
+    maxLines: 1,
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+    locale: Localizations.maybeLocaleOf(context),
+  )..layout();
+  final height = painter.height;
+  painter.dispose();
+  return height;
+}
+
 class _WorkStickyHeaderState extends State<WorkStickyHeader>
     with AutomaticKeepAliveClientMixin {
   bool _childrenBuilt = false;
@@ -408,15 +461,37 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
   Widget build(BuildContext context) {
     super.build(context);
 
+    final title = widget.result.title;
+    final description = widget.result.description;
+    // 收起後 header 只剩 minExtent，標題＋說明兩行在 CJK 字型與放大字級下
+    // 會超過原本固定的 60px；高度直接用量出來的行高，不再假設行距。
+    final contentExtent =
+        _headerVerticalPadding +
+        _measureHeaderLine(context, title, _headerTitleStyle) +
+        (description.isEmpty
+            ? 0.0
+            : _measureHeaderLine(
+                context,
+                description,
+                _headerDescriptionStyle,
+              )) +
+        2;
+    final minExtent = math.max(60.0, contentExtent);
+    final maxExtent = description.isEmpty
+        ? math.max(60.0, contentExtent)
+        : math.max(80.0, contentExtent);
+
     return SliverMainAxisGroup(
       slivers: [
         SliverPersistentHeader(
           pinned: true,
           delegate: _WorkStickyHeaderDelegate(
             headerKey: _headerKey,
-            title: widget.result.title,
-            description: widget.result.description,
+            title: title,
+            description: description,
             isExpanded: widget.isExpanded,
+            minExtent: minExtent,
+            maxExtent: maxExtent,
             onToggle: () {
               final newExpanded = !widget.isExpanded;
               widget.onExpansionChanged(newExpanded);
@@ -492,6 +567,8 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.description,
     required this.isExpanded,
     required this.onToggle,
+    required this.minExtent,
+    required this.maxExtent,
   });
 
   final GlobalKey headerKey;
@@ -501,10 +578,10 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
   final VoidCallback onToggle;
 
   @override
-  double get minExtent => 60;
+  final double minExtent;
 
   @override
-  double get maxExtent => description.isEmpty ? 60 : 80;
+  final double maxExtent;
 
   @override
   Widget build(
@@ -546,21 +623,14 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
                       children: [
                         Text(
                           title,
-                          style: const TextStyle(
-                            color: Color(0xFF176B67),
-                            fontWeight: FontWeight.w700,
-                            fontSize: 16,
-                          ),
+                          style: _headerTitleStyle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                         if (description.isNotEmpty)
                           Text(
                             description,
-                            style: const TextStyle(
-                              color: Color(0xFF687671),
-                              fontSize: 12,
-                            ),
+                            style: _headerDescriptionStyle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -580,7 +650,9 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
   bool shouldRebuild(covariant _WorkStickyHeaderDelegate oldDelegate) {
     return title != oldDelegate.title ||
         description != oldDelegate.description ||
-        isExpanded != oldDelegate.isExpanded;
+        isExpanded != oldDelegate.isExpanded ||
+        minExtent != oldDelegate.minExtent ||
+        maxExtent != oldDelegate.maxExtent;
   }
 }
 

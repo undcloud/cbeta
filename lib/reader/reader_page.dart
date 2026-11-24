@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart' as flutter_material;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/gestures.dart';
@@ -1072,6 +1073,20 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
         // 使用者已翻到別的卷：結果仍交給即將卸載的 FutureBuilder，但不再
         // 留在快取裡，避免快速翻卷時同時保留多份整卷經文。
         if (_activeJuanKey != key) _removeJuanCacheEntry(key, future);
+        // 整卷 parse 完成到排版重建之間還有一次分配，落定樣本放在 1.2 秒後。
+        // 圖片型經卷（金藏等）一整卷就是幾十張頁面掃描圖，閱讀器用
+        // WidgetSpan 逐張載入，`imgs` 先回答「這一卷到底有幾張」。
+        var imageCount = 0;
+        if (kDebugMode) {
+          for (final line in lines) {
+            imageCount += line.images.length;
+          }
+        }
+        AppLog.tickLater(
+          'reader.juan',
+          note: kDebugMode ? '$work:$juan imgs=$imageCount' : '$work:$juan',
+          delayMs: 1200,
+        );
         return lines;
       } catch (_) {
         // Future 失敗後留在快取裡會讓「重試」永遠拿到同一個錯誤。
@@ -1133,9 +1148,29 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     }
   }
 
+  /// debug：ImageCache 的活躍張數／快取張數與位元組數。
+  ///
+  /// `Image.network` 解碼後的點陣不在 Dart 堆裡，命中跳轉若一路把原生
+  /// RSS 推高而堆不動，這串數字會直接顯示是不是圖片在吃。
+  String _imageCacheNote() {
+    if (!kDebugMode) return '';
+    final cache = PaintingBinding.instance.imageCache;
+    final mb = (cache.currentSizeBytes / (1024 * 1024)).toStringAsFixed(1);
+    return 'img=${cache.liveImageCount}/${cache.currentSize} '
+        'pending=${cache.pendingImageCount} imgMB=$mb';
+  }
+
   Future<void> _goToHit(int index) async {
     if (index < 0 || index >= widget.searchHits.length) return;
-    AppLog.op('hit.open');
+    // 連續翻命中可能一分鐘上百次，逐次寫 op 行會把 memory.log 灌滿；
+    // 改成停頓後取樣一次，仍看得到跳轉後的落定水位。
+    AppLog.tickLater(
+      'hit.open',
+      note: [
+        'index=$index',
+        _imageCacheNote(),
+      ].where((part) => part.isNotEmpty).join(' '),
+    );
     final passage = widget.searchHits[index];
     final online = !offlineMode;
     final nextFuture = _cachedJuan(passage, preferOnline: online);
@@ -1156,7 +1191,14 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }
 
   void _changeJuan(int direction) {
-    AppLog.op('juan.change', note: direction > 0 ? 'next' : 'prev');
+    final cacheNote = _imageCacheNote();
+    AppLog.op(
+      'juan.change',
+      note: [
+        direction > 0 ? 'next' : 'prev',
+        cacheNote,
+      ].where((part) => part.isNotEmpty).join(' '),
+    );
     final availableJuans = currentPassage.availableJuans;
     final currentJuan = int.tryParse(currentPassage.juan ?? '');
     if (availableJuans.isEmpty || currentJuan == null) return;
@@ -1194,7 +1236,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
 
   void _selectJuan(int juan) {
     if (juan == int.tryParse(currentPassage.juan ?? '')) return;
-    AppLog.op('juan.select');
+    AppLog.op('juan.select', note: _imageCacheNote());
     final passage = currentPassage.copyWith(
       juan: '$juan',
       linehead: null,

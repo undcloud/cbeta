@@ -70,6 +70,27 @@ void main() {
     expect(hitsIn('般若是般若', '般若'), hasLength(2));
   });
 
+  test('只統計命中數時與逐處命中結果一致（含多義候補）', () {
+    final bytes = normalizeScriptureSource('般若波羅蜜，般弱波羅蜜，般若。').bytes;
+    final patterns = [
+      QueryPattern.fromSlotCandidates([
+        for (final rune in normalizedQueryRunes('般若')) <int>[rune],
+      ]),
+      // 第二槽有兩個候補，走錨點驗證路徑。
+      QueryPattern.fromSlotCandidates(const [
+        [0x822C],
+        [0x82E5, 0x5F31],
+      ]),
+    ];
+    for (final pattern in patterns) {
+      final spans = <NormMatch>[];
+      scanNormMatches(bytes, pattern, spans.add);
+      final tally = countNormMatches(bytes, pattern);
+      expect(tally.count, spans.length);
+      expect(tally.firstStart, spans.isEmpty ? -1 : spans.first.byteStart);
+    }
+  });
+
   test('sidx 序列化往返一致，含作品名與特殊字體區間', () {
     final volume = buildSidxVolume(
       work: 'T0001',

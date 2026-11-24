@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xuefo/scripture/cache.dart';
 import 'package:xuefo/scripture/index_maintenance.dart';
+import 'package:xuefo/scripture/models.dart';
 import 'package:xuefo/scripture/offline_scan.dart';
 import 'package:xuefo/scripture/parser.dart';
 import 'package:xuefo/scripture/sidx_segment.dart';
@@ -129,6 +130,49 @@ void main() {
     expect(session.current.results.length, 25);
     expect(session.current.termHits, 25);
     expect(session.scanning, isFalse);
+  });
+
+  test('結果依經號排序，展開摘要後位置不變', () async {
+    await seedVolumes(25);
+    final session = OfflineScanSession('般若波羅蜜');
+    addTearDown(session.dispose);
+
+    await session.prepare();
+    session.start();
+    await _waitFor(() => session.finished && !session.scanning);
+
+    final works = [for (final result in session.current.results) result.workId];
+    expect(works, orderedEquals([...works]..sort()));
+
+    final first = session.current.results.first;
+    session.applyPassages(first.workId, [
+      ScripturePassage(
+        title: first.title,
+        reference: '卷1',
+        text: '般若波羅蜜',
+        juan: '1',
+        work: first.workId,
+        availableJuans: const [1],
+      ),
+    ]);
+    final rebuilt = session.current.results.first;
+    expect(rebuilt.workId, first.workId);
+    expect(rebuilt.passages, hasLength(1));
+    expect(rebuilt.pendingHits, isEmpty);
+  });
+
+  test('dispose 清掉命中与结果，不留给下一轮搜索', () async {
+    // 新查询会不断建会话；旧会话若只靠 GC，debug 老年代不会立刻还页。
+    await seedVolumes(25);
+    final session = OfflineScanSession('般若波羅蜜');
+
+    await session.prepare();
+    await session.scanChunk();
+    expect(session.current.results, isNotEmpty);
+
+    session.dispose();
+    expect(session.current.results, isEmpty);
+    expect(session.current.termHits, 0);
   });
 
   test('暫停後不再排下一塊，恢復後從中斷處繼續', () async {
@@ -525,6 +569,38 @@ void main() {
     expect(await buildOfflineIndexBatch(targets), 0);
   });
 
+  test('同段多卷走區塊讀路徑，命中數與摘要仍正確', () async {
+    for (var juan = 1; juan <= 8; juan++) {
+      await scriptureVolumeStore.write(
+        CachedScriptureVolume(
+          work: 'T1234',
+          juan: '$juan',
+          contentVersion: 'v1',
+          html:
+              '<div id="body">'
+              '<p class="juan">區塊經第$juan卷</p>'
+              '<span class="lb" id="t1234n000${juan}_p0001a01"></span>'
+              '<span class="t">般若波羅蜜多心經</span>'
+              '</div>',
+        ),
+      );
+    }
+    final targets = await targetsFor(8);
+    expect(await buildOfflineIndexBatch(targets), 8);
+
+    debugSidxRangeReads = 0;
+    debugSidxBodyReads = 0;
+    final outcome = await runOfflineScan(requestFor('般若', targets));
+    // 八卷同段、字集全過，應合併成一次區塊讀並直接得到摘要。
+    expect(debugSidxRangeReads, 1);
+    expect(debugSidxBodyReads, 8);
+    expect(outcome.termHits, 8);
+    expect(outcome.hitVolumes, 8);
+    final group = outcome.groups.single;
+    expect(group.hitCount, 8);
+    expect(group.hits.map((hit) => hit.juan), hasLength(8));
+  });
+
   test('建置佇列攢批交出去，flush 之後才全部落地', () async {
     await seedVolumes(5);
     final targets = await targetsFor(5);
@@ -539,7 +615,7 @@ void main() {
     expect((await runOfflineScan(requestFor('波羅蜜', targets))).builtIndexes, 0);
   });
 
-  test('.sidx 記憶體快取讓重複搜尋不再讀檔', () async {
+  test('.sidx 不再快取卷視圖：重複搜尋重新讀段檔，只留摘要', () async {
     await seedVolumes(3);
     final targets = await targetsFor(3);
     final request = requestFor('波羅蜜', targets);
@@ -551,7 +627,14 @@ void main() {
 
     debugSidxBodyReads = 0;
     expect((await runOfflineScan(request)).termHits, 3);
-    expect(debugSidxBodyReads, 0);
+    // 舊版把每卷視圖放進 24 MB 快取，重複搜尋可以完全不讀檔；代價是視圖
+    // 釘住整個區塊，2 萬卷一輪把 scudo 高水位推到 GB 級。現在重新讀檔
+    // （OS 頁快取吸收 I/O），常駐的只有有上限的掃描緩衝。
+    expect(debugSidxBodyReads, 3);
+    expect(
+      debugSidxScanStats().scratchBytes,
+      lessThanOrEqualTo(32 * 1024 * 1024),
+    );
   });
 
   test('同一部經再展開一次不重解析整卷', () async {
@@ -760,7 +843,7 @@ void main() {
     expect(await store.countVolumes(), 0);
   });
 
-  test('同段多卷合併區塊讀，逐卷取用不再碰段檔', () async {
+  test('同段多卷合併區塊讀，直接留下掃描摘要、不持有卷視圖', () async {
     final store = SidxSegmentStore(directoryProvider: () async => tempDir);
     final writer = await store.beginWrite(11);
     expect(writer, isNotNull);
@@ -788,16 +871,20 @@ void main() {
     debugSidxRangeReads = 0;
     final reader = await store.openReader(11);
     expect(reader, isNotNull);
-    await reader!.prefetchVolumes(entries);
+    final pattern = QueryPattern.fromSlotCandidates([
+      for (final rune in '般若'.runes) <int>[rune],
+    ]);
+    final facts = await reader!.prefetchScan(entries, pattern);
     expect(debugSidxRangeReads, 1);
     expect(debugSidxBodyReads, entries.length);
+    expect(facts, hasLength(entries.length));
     for (final entry in entries) {
-      final volume = await reader.readVolume(entry);
-      expect(volume, isNotNull);
-      expect(volume!.juan, '1');
+      final scanned = facts[entry.key];
+      expect(scanned, isNotNull);
+      expect(scanned!.matches, greaterThan(0));
+      expect(scanned.title, isNotEmpty);
+      expect(scanned.linehead, isNotEmpty);
     }
-    // 六卷都已由區塊讀進快取，逐卷取用不該再讀段檔。
-    expect(debugSidxBodyReads, entries.length);
   });
 
   test('舊版一卷一檔的 .sidx 會搬進段檔並刪除', () async {

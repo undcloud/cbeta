@@ -26,4 +26,7 @@
 
 - 设定值本体、SharedPreferences key 都在 `lib/settings/display_settings.dart`，
   本文件只做 UI；
+- 字号与行高滑杆拖动时只更新本地预览，`onChangeEnd` 才调用 `update()`：每帧
+  `update()` 会让首页与阅读器跟着重建并重排版整卷经文，连续拖动可把引擎侧
+  排版缓存堆到 GB 级；
 - 悉曇/蘭札字体的显示由字型 chip 控制，解析侧逻辑见 `lib/scripture/`。

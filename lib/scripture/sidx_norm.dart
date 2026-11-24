@@ -376,6 +376,20 @@ void scanNormMatches(
   Uint8List text,
   QueryPattern pattern,
   void Function(NormMatch match) onMatch,
+) => scanNormSpans(
+  text,
+  pattern,
+  (start, length) => onMatch(NormMatch(start, length)),
+);
+
+/// 同 [scanNormMatches]，但只回報區間、不為每處命中配置 [NormMatch]。
+///
+/// 第一階段掃描每卷只要「幾處命中」，常用字全藏一輪有兩百多萬處；
+/// 逐處配置物件會把 worker 的老生代一路推高。
+void scanNormSpans(
+  Uint8List text,
+  QueryPattern pattern,
+  void Function(int start, int length) onMatch,
 ) {
   if (pattern.isBlank || text.isEmpty) return;
   final single = pattern.singleBytes;
@@ -385,8 +399,7 @@ void scanNormMatches(
   }
   final anchor = pattern.anchorSlot;
   for (final candidate in pattern.slotBytes[anchor]) {
-    _scanBytes(text, candidate, (match) {
-      final anchorStart = match.byteStart;
+    _scanBytes(text, candidate, (anchorStart, _) {
       var right = anchorStart + candidate.length;
       for (var slot = anchor + 1; slot < pattern.slotCount; slot++) {
         final consumed = _consumeForward(text, right, pattern.slotBytes[slot]);
@@ -399,9 +412,23 @@ void scanNormMatches(
         if (produced < 0) return;
         left = produced;
       }
-      onMatch(NormMatch(left, right - left));
+      onMatch(left, right - left);
     });
   }
+}
+
+/// 命中總數與第一處的起始位移；第一階段掃描用，不保留逐處命中。
+({int count, int firstStart}) countNormMatches(
+  Uint8List text,
+  QueryPattern pattern,
+) {
+  var count = 0;
+  var firstStart = -1;
+  scanNormSpans(text, pattern, (start, _) {
+    if (count == 0) firstStart = start;
+    count += 1;
+  });
+  return (count: count, firstStart: firstStart);
 }
 
 /// 從 [offset] 起依序嘗試候補編碼，回傳消耗後的位移；不符回傳 -1。
@@ -434,7 +461,7 @@ bool _bytesAt(Uint8List text, int offset, Uint8List bytes) {
 void _scanBytes(
   Uint8List text,
   Uint8List needle,
-  void Function(NormMatch match) onMatch,
+  void Function(int start, int length) onMatch,
 ) {
   final length = needle.length;
   if (length == 0 || text.length < length) return;
@@ -449,7 +476,7 @@ void _scanBytes(
     final tail = text[window + length - 1];
     // 先比最後一個字節（多數窗口在這裡就被排除），相符才做完整比對。
     if (tail == lastByte && _bytesAt(text, window, needle)) {
-      onMatch(NormMatch(window, length));
+      onMatch(window, length);
       window += 1;
       continue;
     }

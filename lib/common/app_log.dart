@@ -19,7 +19,11 @@ class AppLog {
   static const _memoryFileName = 'memory.log';
   static const _memoryOldFileName = 'memory.log.1';
   static const _maxBytes = 4 * 1024 * 1024;
-  static const _memoryMaxBytes = 256 * 1024;
+
+  /// 以 8 小時的全量經文下載估算，每小時約寫 100 KB（5 秒 tick 加 60 秒
+  /// 呼叫統計），4 MB 足夠撐完整場測試而不輪替；輪替只保留一份 `.1`，
+  /// 額度太小會把開頭的基準線吃掉。
+  static int _memoryMaxBytes = 4 * 1024 * 1024;
   static const _callFlushEveryTicks = 12;
   static const _memoryCsvHeader =
       'sec,event,phase,works,juans,rss_mb,peak_mb,op,note';
@@ -40,6 +44,8 @@ class AppLog {
   static int? _memoryJuans;
   static String? _lastOpCode;
   static int _lastOpMs = 0;
+  static final Map<String, Timer> _settleTimers = {};
+  static final Map<String, String?> _settleNotes = {};
   static final Map<String, _CallStat> _callStats = {};
   static final Map<String, int> _activeCalls = {};
   static final Map<String, int> _callOverlap = {};
@@ -213,11 +219,20 @@ class AppLog {
     _memoryTimer = null;
   }
 
+  /// 測試用：縮小輪替額度，不必真的寫滿 4 MB 才能驗證輪替。
+  @visibleForTesting
+  static void debugSetMemoryCap(int bytes) => _memoryMaxBytes = bytes;
+
   /// 測試用：關閉記憶體時間線的檔案句柄，讓測試可以刪掉臨時目錄。
   @visibleForTesting
   static void debugCloseMemoryLog() {
     _memoryTimer?.cancel();
     _memoryTimer = null;
+    for (final timer in _settleTimers.values) {
+      timer.cancel();
+    }
+    _settleTimers.clear();
+    _settleNotes.clear();
     try {
       _memoryHandle?.closeSync();
     } catch (_) {}
@@ -265,6 +280,41 @@ class AppLog {
     );
   }
 
+  /// 同 [op]，但附上整程 RSS 拆分（只讀 `/proc/self/status`，幾 KB）。
+  ///
+  /// 用在每次拆池這種高頻節點；smaps 聚合留給低頻的 [opWithNative]。
+  static void opWithRss(String code, {String? note}) {
+    if (!kDebugMode) return;
+    if (_memoryWatch == null) _startMemorySession();
+    if (_memoryWatch == null) return;
+    final rss = _statusSummary();
+    op(
+      code,
+      note: [
+        if (note != null && note.isNotEmpty) note,
+        if (rss.isNotEmpty) rss,
+      ].join(' '),
+    );
+  }
+
+  /// 同 [op]，但附上整程原生記憶體拆分（含 scudo 聚合）。
+  ///
+  /// 會讀完整 smaps（實機約 1.7MB、兩千多個映射），解析本身就有配置；
+  /// 只放在低頻節點，否則探針會污染它要量的原生水位。
+  static void opWithNative(String code, {String? note}) {
+    if (!kDebugMode) return;
+    if (_memoryWatch == null) _startMemorySession();
+    if (_memoryWatch == null) return;
+    final native = _nativeSummary();
+    op(
+      code,
+      note: [
+        if (note != null && note.isNotEmpty) note,
+        if (native.isNotEmpty) native,
+      ].join(' '),
+    );
+  }
+
   static void memoryTick({
     required String phase,
     int? works,
@@ -273,6 +323,38 @@ class AppLog {
   }) {
     if (!kDebugMode) return;
     _writeTick(phase, works: works, juans: juans, note: note);
+  }
+
+  /// 互動操作「落定」後的取樣：延遲寫一列 `event=tick`，`note` 以
+  /// `after.<label>` 開頭並附 `heap=used/capMB`。
+  ///
+  /// `op` 行記的是點下去那一刻，字體切換、側欄展開、搜尋結果這類分配發生在
+  /// 之後的重建幀，只有延遲樣本看得到。同一 label 在延遲內重複呼叫只留最後
+  /// 一次（字體滑桿一次拖動會觸發十幾次 `update`），不同 label 各自計時。
+  /// 沒開日誌檔（測試、release）時直接跳過，不留下 pending timer。
+  static void tickLater(String label, {String? note, int delayMs = 800}) {
+    if (!kDebugMode) return;
+    if (_memoryWatch == null) _startMemorySession();
+    if (_memoryWatch == null) return;
+    _settleNotes[label] = note;
+    _settleTimers[label]?.cancel();
+    _settleTimers[label] = Timer(Duration(milliseconds: delayMs), () {
+      _settleTimers.remove(label);
+      final settledNote = _settleNotes.remove(label);
+      unawaited(() async {
+        final heap = await heapSample();
+        memoryTick(
+          phase: _memoryPhase,
+          works: _memoryWorks,
+          juans: _memoryJuans,
+          note: [
+            'after.$label',
+            if (settledNote != null && settledNote.isNotEmpty) settledNote,
+            if (heap.isNotEmpty) heap,
+          ].join(' '),
+        );
+      }());
+    });
   }
 
   static void memoryEnd(String note, {int? works, int? juans}) {
@@ -297,6 +379,7 @@ class AppLog {
   static Future<void> debugHeapProfile(
     String phase, {
     bool purge = true,
+    bool gcAll = false,
   }) async {
     if (!kDebugMode) return;
     try {
@@ -328,7 +411,9 @@ class AppLog {
         // VM service 只接受省略或 `gc=true`；傳 `gc=false` 會被判 Invalid
         // params 而整筆跳過，worker 的堆就永遠量不到。
         final args = <String, String>{'isolateId': id};
-        if (first) args['gc'] = 'true';
+        // 掃描後的探針要對每個 worker 先 GC，不然回報的 usage 含垃圾，
+        // 分不出「活物件」與「old-gen 高水位」。
+        if (first || gcAll) args['gc'] = 'true';
         final profile = await _serviceGet(base, 'getAllocationProfile', args);
         first = false;
         if (profile == null) {
@@ -586,6 +671,14 @@ class AppLog {
   /// 能回答「不在任何 isolate heap 裡的記憶體」是匿名頁（native malloc、VM
   /// 保留頁）還是檔案映射。非 Linux（iOS、測試）讀不到就回空字串。
   static String _nativeSummary() {
+    final summary = _statusSummary();
+    if (summary.isEmpty) return '';
+    final top = _topSmaps();
+    return top.isEmpty ? summary : '$summary top=$top';
+  }
+
+  /// 只讀 `/proc/self/status` 的 RSS 拆分；沒有 smaps 的逐映射聚合。
+  static String _statusSummary() {
     try {
       final status = File('/proc/self/status').readAsStringSync();
       final values = <String, String>{};
@@ -601,11 +694,9 @@ class AppLog {
         return n == null ? '?' : (n ~/ 1024).toString();
       }
 
-      final summary =
-          'vmRss=${mb('VmRSS')} anon=${mb('RssAnon')} file=${mb('RssFile')} '
-          'shmem=${mb('RssShmem')} swap=${mb('VmSwap')} data=${mb('VmData')}MB';
-      final top = _topSmaps();
-      return top.isEmpty ? summary : '$summary top=$top';
+      return 'vmRss=${mb('VmRSS')} anon=${mb('RssAnon')} '
+          'file=${mb('RssFile')} shmem=${mb('RssShmem')} '
+          'swap=${mb('VmSwap')} data=${mb('VmData')}MB';
     } catch (_) {
       return '';
     }
@@ -720,10 +811,14 @@ class AppLog {
       final rows = <(String, int)>[];
       for (final entry in classes) {
         if (entry is! Map) continue;
-        final cls = entry['class'];
+        // ClassHeapStats 的類別參照欄位叫 `classRef`（不是 `class`），
+        // 讀錯鍵會讓 `name` 永遠是 null、整段 top= 空白。
+        final cls = entry['classRef'] ?? entry['class'];
         final name = cls is Map ? cls['name'] : null;
-        final bytes = entry['bytes'];
-        if (name is String && bytes is int && bytes > 1024 * 1024) {
+        // VM service 的 ClassHeapStats 欄位是 `bytesCurrent`；舊版日誌裡的
+        // `bytes` 在現行 SDK 不存在，只讀它會讓整段 top= 空白。
+        final bytes = entry['bytesCurrent'] ?? entry['bytes'];
+        if (name is String && bytes is int && bytes > 512 * 1024) {
           rows.add((name, bytes));
         }
       }
@@ -982,10 +1077,11 @@ class AppLog {
     return '"${value.replaceAll('"', '""')}"';
   }
 
-  /// 記憶體時間線的寫入。超過 256 KB 不再靜音（2026-11-22 那樣做把匯入最後
-  /// 67 秒連 `end` 列都吃掉了），而是就地輪替：整份改名为 `memory.log.1`，
-  /// 新的 `memory.log` 接着寫。`sec` 仍從本次啟動算起，兩份串起來就是完整時間線，
-  /// 匯出端（`MainActivity.appendMemoryCsv`）本來就是先 `.1` 後 `memory.log`。
+  /// 記憶體時間線的寫入。超過 `_memoryMaxBytes` 不再靜音（2026-11-22 那樣做
+  /// 把匯入最後 67 秒連 `end` 列都吃掉了），而是就地輪替：整份改名为
+  /// `memory.log.1`，新的 `memory.log` 接着寫。`sec` 仍從本次啟動算起，
+  /// 兩份串起來就是完整時間線，匯出端（`MainActivity.appendMemoryCsv`）
+  /// 本來就是先 `.1` 後 `memory.log`。
   static void _memoryWrite(String line) {
     if (_memoryHandle == null) return;
     if (_memoryBytes > _memoryMaxBytes && !_rotateMemoryLog()) return;

@@ -41,13 +41,21 @@ class FullTextSearchSnapshot {
 }
 
 class FullTextSearchCache {
+  /// 快照会钉住整批结果（含离线待展开命中），十连搜不能让十份都常驻。
+  static const int maxSnapshots = 3;
+
   static final Map<String, FullTextSearchSnapshot> _snapshots = {};
 
   static String _key(String query, bool offline) =>
       '${offline ? 'offline' : 'online'}:$query';
 
-  static FullTextSearchSnapshot? get(String query, {required bool offline}) =>
-      _snapshots[_key(query, offline)];
+  static FullTextSearchSnapshot? get(String query, {required bool offline}) {
+    final key = _key(query, offline);
+    final snapshot = _snapshots.remove(key);
+    if (snapshot == null) return null;
+    _snapshots[key] = snapshot;
+    return snapshot;
+  }
 
   static void remember(
     String query, {
@@ -58,14 +66,22 @@ class FullTextSearchCache {
     required int totalTermHits,
     bool hasMore = false,
   }) {
-    _snapshots[_key(query, offline)] = FullTextSearchSnapshot(
+    final key = _key(query, offline);
+    _snapshots.remove(key);
+    _snapshots[key] = FullTextSearchSnapshot(
       results: List.unmodifiable(results),
       nextStart: nextStart,
       totalFound: totalFound,
       totalTermHits: totalTermHits,
       hasMore: hasMore,
     );
+    while (_snapshots.length > maxSnapshots) {
+      _snapshots.remove(_snapshots.keys.first);
+    }
   }
+
+  static void forget(String query, {required bool offline}) =>
+      _snapshots.remove(_key(query, offline));
 
   static void debugReset() => _snapshots.clear();
 }

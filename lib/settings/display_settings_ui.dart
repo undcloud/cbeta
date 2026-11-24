@@ -101,38 +101,8 @@ class _DisplaySettingsPanel extends StatelessWidget {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
                 children: [
-                  _SettingLabel(
-                    title: '經文字體大小',
-                    value: '${settings.fontSize}px',
-                  ),
-                  Slider(
-                    key: const ValueKey('scriptureFontSize'),
-                    min: 14,
-                    max: 32,
-                    divisions: 18,
-                    value: settings.fontSize.toDouble(),
-                    label: '${settings.fontSize}px',
-                    onChanged: (value) => updateDisplaySetting(
-                      context,
-                      () => settings.update(fontSize: value.round()),
-                    ),
-                  ),
-                  _SettingLabel(
-                    title: '經文行高',
-                    value: settings.lineHeight.toStringAsFixed(1),
-                  ),
-                  Slider(
-                    key: const ValueKey('scriptureLineHeight'),
-                    min: 1.2,
-                    max: 3,
-                    divisions: 18,
-                    value: settings.lineHeight,
-                    label: settings.lineHeight.toStringAsFixed(1),
-                    onChanged: (value) => updateDisplaySetting(
-                      context,
-                      () => settings.update(lineHeight: value),
-                    ),
-                  ),
+                  _FontSizeSlider(settings: settings),
+                  _LineHeightSlider(settings: settings),
                   const _SettingLabel(title: '經文字型'),
                   Wrap(
                     spacing: 8,
@@ -449,6 +419,96 @@ class _SettingLabel extends StatelessWidget {
       ],
     ),
   );
+}
+
+/// 拖動時只更新本地預覽，松手才寫入設定。
+///
+/// 每幀呼叫 `update()` 會讓首頁與閱讀器跟著 rebuild 並重排版整卷經文，
+/// 連續拖動十幾次就能把引擎側的排版快取堆到 GB 級。
+class _FontSizeSlider extends StatefulWidget {
+  const _FontSizeSlider({required this.settings});
+
+  final ScriptureDisplaySettings settings;
+
+  @override
+  State<_FontSizeSlider> createState() => _FontSizeSliderState();
+}
+
+class _FontSizeSliderState extends State<_FontSizeSlider> {
+  double? _preview;
+
+  @override
+  Widget build(BuildContext context) {
+    final value = _preview ?? widget.settings.fontSize.toDouble();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SettingLabel(title: '經文字體大小', value: '${value.round()}px'),
+        Slider(
+          key: const ValueKey('scriptureFontSize'),
+          min: 14,
+          max: 32,
+          divisions: 18,
+          value: value,
+          label: '${value.round()}px',
+          onChanged: (next) => setState(() => _preview = next),
+          onChangeEnd: (next) {
+            setState(() => _preview = null);
+            unawaited(
+              updateDisplaySetting(
+                context,
+                () => widget.settings.update(fontSize: next.round()),
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+}
+
+class _LineHeightSlider extends StatefulWidget {
+  const _LineHeightSlider({required this.settings});
+
+  final ScriptureDisplaySettings settings;
+
+  @override
+  State<_LineHeightSlider> createState() => _LineHeightSliderState();
+}
+
+class _LineHeightSliderState extends State<_LineHeightSlider> {
+  double? _preview;
+
+  @override
+  Widget build(BuildContext context) {
+    final value = _preview ?? widget.settings.lineHeight;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SettingLabel(title: '經文行高', value: value.toStringAsFixed(1)),
+        Slider(
+          key: const ValueKey('scriptureLineHeight'),
+          min: 1.2,
+          max: 3,
+          divisions: 18,
+          value: value,
+          label: value.toStringAsFixed(1),
+          onChanged: (next) => setState(() => _preview = next),
+          onChangeEnd: (next) {
+            setState(() => _preview = null);
+            unawaited(
+              updateDisplaySetting(
+                context,
+                () => widget.settings.update(lineHeight: next),
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
 }
 
 class _FontChip extends StatelessWidget {

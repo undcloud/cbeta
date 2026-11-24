@@ -41,6 +41,68 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('pinned work header fits with an enlarged text scale', (
+    tester,
+  ) async {
+    // 真機 11:45 那批 `RenderFlex overflowed by 9.0 pixels on the bottom`
+    // 就是展開後 header 釘住收起到 60px，放大的標題＋說明兩行塞不下。
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final scrollController = ScrollController();
+    addTearDown(scrollController.dispose);
+    var expanded = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => CustomScrollView(
+              controller: scrollController,
+              slivers: [
+                WorkStickyHeader(
+                  result: ScriptureSearchResult(
+                    title: 'T0001 測試經',
+                    description: '唐三藏法師玄奘奉詔譯',
+                    passages: [
+                      for (var i = 0; i < 40; i++)
+                        ScripturePassage(
+                          title: 'T0001 測試經',
+                          reference: 'T0001 卷1 第$i句',
+                          text: '菩薩摩訶薩應如是修行第$i句',
+                          juan: '1',
+                        ),
+                    ],
+                  ),
+                  query: '菩薩',
+                  workKey: 'T0001',
+                  isExpanded: expanded,
+                  onExpansionChanged: (value) =>
+                      setState(() => expanded = value),
+                  onPassageTap: (_, _) {},
+                  scrollController: scrollController,
+                ),
+                SliverToBoxAdapter(child: Container(height: 2000)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    final scaler = MediaQuery.textScalerOf(
+      tester.element(find.byType(WorkStickyHeader)),
+    );
+    expect(scaler.scale(16), greaterThan(20), reason: '放大字級必須真的生效');
+
+    // 展開後 group 才有足夠內容讓 header 釘在頂端並收起到 minExtent。
+    await tester.tap(find.text('T0001 測試經').first);
+    await tester.pump();
+    expect(expanded, isTrue);
+
+    scrollController.jumpTo(300);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('homepage dictionary header keeps sliver geometry valid', (
     tester,
   ) async {

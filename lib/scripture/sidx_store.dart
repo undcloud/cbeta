@@ -294,6 +294,12 @@ int debugSidxBodyReads = 0;
 /// 測試計數：段內合併區塊讀的次數。
 int debugSidxRangeReads = 0;
 
+/// 診斷計數：區塊讀實際向檔案要了多少位元組（worker 記憶體歸因用）。
+int debugSidxRangeBytes = 0;
+
+/// 診斷計數：逐卷讀取（未經區塊合併）的位元組數。
+int debugSidxBodyBytes = 0;
+
 /// 測試計數：為取得來源戳記而 stat `.json` 的次數。世代驗證過且之後沒有
 /// 寫入時，整輪掃描不該增加。
 int debugSidxStampReads = 0;
@@ -918,9 +924,6 @@ class SidxScanVolume implements SidxSearchVolume {
   final int _titleOffset;
   final int _titleLength;
   String? _title;
-
-  /// 快取計價用：視圖會保留整個編碼檔，不能只算正文長度。
-  int get byteLength => _source.length;
 
   @override
   String get title {

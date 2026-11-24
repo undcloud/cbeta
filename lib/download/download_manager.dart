@@ -317,73 +317,96 @@ class DownloadManager extends ChangeNotifier {
   Future<void> startDownload() async {
     if (_status == DownloadStatus.downloading) return;
     AppLog.op('dl.start');
+    AppLog.memoryBegin('cbeta-api');
+    _syncMemoryPhase();
+    unawaited(AppLog.debugHeapProfile('pre-download'));
     try {
-      final meta = await catalogStore.readMeta();
-      _catalogRelease = meta.releaseVersion.isEmpty
-          ? null
-          : meta.releaseVersion;
-    } catch (error) {
-      debugPrint('Catalog release refresh failed: $error');
-    }
-    _cancelled = false;
-    _completedCount = 0;
-    _failedCount = 0;
-    _failedWorkIds.clear();
-    _completedJuans = 0;
-    _totalItems = 0;
-    _totalJuans = 0;
-    _speedSamples.clear();
-    _receivedBytes = 0;
-    _status = DownloadStatus.downloading;
-    _progress = const DownloadProgress(
-      totalItems: 0,
-      completedItems: 0,
-      failedItems: 0,
-      totalJuans: 0,
-      completedJuans: 0,
-    );
-    unawaited(_startNotification());
-    notifyListeners();
-
-    final attempted = <String>{};
-    while (!_cancelled) {
-      final items = _collectPendingItems(attempted);
-      if (items.isEmpty) break;
-      for (final item in items) {
-        attempted.add(item.work);
+      try {
+        final meta = await catalogStore.readMeta();
+        _catalogRelease = meta.releaseVersion.isEmpty
+            ? null
+            : meta.releaseVersion;
+      } catch (error) {
+        debugPrint('Catalog release refresh failed: $error');
       }
-      _totalItems += items.length;
-      _totalJuans += items.fold<int>(
-        0,
-        (sum, item) => sum + _expectedJuanCount(item),
+      _cancelled = false;
+      _completedCount = 0;
+      _failedCount = 0;
+      _failedWorkIds.clear();
+      _completedJuans = 0;
+      _totalItems = 0;
+      _totalJuans = 0;
+      _speedSamples.clear();
+      _receivedBytes = 0;
+      _status = DownloadStatus.downloading;
+      _progress = const DownloadProgress(
+        totalItems: 0,
+        completedItems: 0,
+        failedItems: 0,
+        totalJuans: 0,
+        completedJuans: 0,
       );
+      unawaited(_startNotification());
+      notifyListeners();
+
+      final attempted = <String>{};
+      while (!_cancelled) {
+        final items = _collectPendingItems(attempted);
+        if (items.isEmpty) break;
+        for (final item in items) {
+          attempted.add(item.work);
+        }
+        _totalItems += items.length;
+        _totalJuans += items.fold<int>(
+          0,
+          (sum, item) => sum + _expectedJuanCount(item),
+        );
+        _progress = _buildProgress(
+          currentWork: _progress?.currentWork,
+          currentJuan: _progress?.currentJuan,
+        );
+        _updateNotification();
+        notifyListeners();
+        await _processDownloadQueue(items);
+      }
+
+      await _saveWorkJuansIfDirty();
+
+      // 索引建置在背景 worker 裡追進度：收完才宣告結束，否則使用者以為下載好了，
+      // 第一次搜還是得自己把沒建完的卷補一遍。
+      await offlineIndexQueue.flush();
+      if (_completedJuans > 0) indexUpdateService.requestUpdate();
+
+      _status = _cancelled
+          ? DownloadStatus.cancelled
+          : _failedCount > 0
+          ? DownloadStatus.failed
+          : DownloadStatus.completed;
       _progress = _buildProgress(
         currentWork: _progress?.currentWork,
         currentJuan: _progress?.currentJuan,
       );
-      _updateNotification();
       notifyListeners();
-      await _processDownloadQueue(items);
+      unawaited(downloadNotifications.stop());
+    } finally {
+      // 全量下載要跑數小時，開頭與結尾各留一個 g1 堆探針，才好把峰值歸因到
+      // Dart 堆、scudo 原生頁或檔案映射。
+      _syncMemoryPhase();
+      await AppLog.debugHeapProfile('post-download');
+      AppLog.memoryEnd(
+        'cbeta-api',
+        works: _completedCount,
+        juans: _completedJuans,
+      );
     }
+  }
 
-    await _saveWorkJuansIfDirty();
-
-    // 索引建置在背景 worker 裡追進度：收完才宣告結束，否則使用者以為下載好了，
-    // 第一次搜還是得自己把沒建完的卷補一遍。
-    await offlineIndexQueue.flush();
-    if (_completedJuans > 0) indexUpdateService.requestUpdate();
-
-    _status = _cancelled
-        ? DownloadStatus.cancelled
-        : _failedCount > 0
-        ? DownloadStatus.failed
-        : DownloadStatus.completed;
-    _progress = _buildProgress(
-      currentWork: _progress?.currentWork,
-      currentJuan: _progress?.currentJuan,
+  void _syncMemoryPhase() {
+    AppLog.memorySetPhase(
+      phase: 'down',
+      works: _completedCount,
+      juans: _completedJuans,
     );
-    notifyListeners();
-    unawaited(downloadNotifications.stop());
   }
 
   String _notificationText(DownloadProgress progress) {
@@ -465,6 +488,7 @@ class DownloadManager extends ChangeNotifier {
     var pending = _pendingJuans(item.work, expected);
     if (pending.isEmpty) {
       _completedCount++;
+      _syncMemoryPhase();
       notifyListeners();
       return;
     }
@@ -570,6 +594,14 @@ class DownloadManager extends ChangeNotifier {
     } else {
       _completedCount++;
     }
+    // 每部作品一行：8 小時的長跑裡，事後可把 RSS 跳升對到當時下的是哪一部。
+    _syncMemoryPhase();
+    AppLog.memoryTick(
+      phase: 'down',
+      works: _completedCount,
+      juans: _completedJuans,
+      note: 'w=${item.work}',
+    );
     _progress = _buildProgress(
       currentWork: _progress?.currentWork,
       currentJuan: _progress?.currentJuan,
@@ -600,6 +632,7 @@ class DownloadManager extends ChangeNotifier {
       );
       await _saveVersions();
       _completedJuans++;
+      _syncMemoryPhase();
       _progress = _buildProgress(currentWork: work, currentJuan: volume.juan);
       _updateNotification();
       notifyListeners();
