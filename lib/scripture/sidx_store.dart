@@ -145,6 +145,10 @@ const _lineRecordSize = 20;
 const _runRecordSize = 16;
 const _endian = Endian.little;
 
+/// 段級倒排查詢只讀標頭與行定位表，公開版面常數避免兩邊各抄一份。
+const int sidxHeaderSize = _headerSize;
+const int sidxLineRecordSize = _lineRecordSize;
+
 /// `.sidx` 的讀寫；檔名與經卷一致（`{work}-{juan}.sidx`），放在 `cbeta_sidx/`。
 class ScriptureIndexStore {
   ScriptureIndexStore({Future<Directory> Function()? directoryProvider})
@@ -737,6 +741,42 @@ _SidxSections? _parseHeader(Uint8List bytes, {bool fullFile = true}) {
     titleLength: titleLength,
     textOffset: textOffset,
     textLength: textLength,
+  );
+}
+
+/// 只讀 64 位元組標頭就能拿到的段落位置；倒排查詢靠它直接跳去讀標題、
+/// 行定位表與行首池，不必把整卷正文讀進來。
+class SidxPrefixLayout {
+  const SidxPrefixLayout({
+    required this.sourceStamp,
+    required this.lineCount,
+    required this.lineTableOffset,
+    required this.headPoolOffset,
+    required this.headPoolLength,
+    required this.titleOffset,
+    required this.titleLength,
+  });
+
+  final int sourceStamp;
+  final int lineCount;
+  final int lineTableOffset;
+  final int headPoolOffset;
+  final int headPoolLength;
+  final int titleOffset;
+  final int titleLength;
+}
+
+SidxPrefixLayout? decodeSidxPrefixLayout(Uint8List header) {
+  final sections = _parseHeader(header, fullFile: false);
+  if (sections == null) return null;
+  return SidxPrefixLayout(
+    sourceStamp: sections.sourceStamp,
+    lineCount: sections.lineCount,
+    lineTableOffset: sections.lineTableOffset,
+    headPoolOffset: sections.headPoolOffset,
+    headPoolLength: sections.headPoolLength,
+    titleOffset: sections.titleOffset,
+    titleLength: sections.titleLength,
   );
 }
 

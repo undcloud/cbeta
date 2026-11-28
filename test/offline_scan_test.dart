@@ -438,6 +438,50 @@ void main() {
     expect(other.pendingHits, isNotEmpty);
   });
 
+  test('按卷惰性展開：只解析點開那一卷，其餘卷留在待展開', () async {
+    for (var juan = 1; juan <= 3; juan++) {
+      await scriptureVolumeStore.write(
+        CachedScriptureVolume(
+          work: 'T2000',
+          juan: '$juan',
+          contentVersion: 'v1',
+          html:
+              '<div id="body">'
+              '<p class="juan">卷$juan</p>'
+              '<span class="lb" id="t2000n000${juan}_p0001a01"></span>'
+              '<span class="t">般若波羅蜜多心經</span>'
+              '</div>',
+        ),
+      );
+    }
+    final session = OfflineScanSession('般若');
+    addTearDown(session.dispose);
+    await session.prepare();
+    await session.scanChunk();
+    expect(session.pendingHitsFor('T2000'), hasLength(3));
+
+    final hits = session.pendingHitsForJuan('T2000', '1');
+    expect(hits, hasLength(1));
+    expect(hits.single.count, 1);
+    final passages = await expandOfflineWork(
+      work: 'T2000',
+      hits: hits,
+      query: '般若',
+      availableJuans: session.juansFor('T2000'),
+    );
+    expect(passages, isNotEmpty);
+    session.applyJuanPassages('T2000', '1', passages);
+
+    final result = session.current.results.single;
+    expect(result.passages, isNotEmpty);
+    expect(result.passages.every((item) => item.juan == '1'), isTrue);
+    expect(
+      result.pendingHits.map((hit) => hit.juan),
+      unorderedEquals(['2', '3']),
+    );
+    expect(session.pendingHitsForJuan('T2000', '2'), hasLength(1));
+  });
+
   test('簡體輸入匹配繁體正文，且不會誤跳卷', () async {
     await SimplifiedTraditionalConverter.load();
     await seedVolumes(2);
@@ -555,6 +599,45 @@ void main() {
     releaseSharedOfflineScanPool();
     expect(sharedOfflineScanPool(), isNot(same(pool)));
     releaseSharedOfflineScanPool();
+  });
+
+  test('索引更新共用池時收尾只關句柄，命中與展開快取都留著', () async {
+    offlineScanIsolateOverride = true;
+    addTearDown(() => offlineScanIsolateOverride = null);
+    addTearDown(releaseSharedOfflineScanPool);
+    await seedVolumes(8);
+    final targets = await targetsFor(8);
+    final request = requestFor('般若', targets);
+
+    final pool = sharedOfflineScanPool();
+    final first = await pool.run(request, 4);
+    expect(first.termHits, 8);
+    final group = first.groups.first;
+    final expanded = await expandOfflineWork(
+      work: group.work,
+      hits: group.hits,
+      query: '般若',
+    );
+    expect(expanded, isNotEmpty);
+
+    await pool.trimCaches();
+    expect(sharedOfflineScanPool(), same(pool));
+
+    // 段正文句柄關掉了也要能重新開檔：第二輪命中不變。
+    expect((await pool.run(request, 4)).termHits, 8);
+    // 不能拆池的場合（索引更新共用）展開快取也不在收尾範圍：同一部經不必
+    // 重讀重解析整卷。
+    debugScriptureHtmlParses = 0;
+    final again = await expandOfflineWork(
+      work: group.work,
+      hits: group.hits,
+      query: '般若',
+    );
+    expect(debugScriptureHtmlParses, 0);
+    expect(
+      again.map((passage) => passage.text).toList(),
+      expanded.map((passage) => passage.text).toList(),
+    );
   });
 
   test('下載時預建索引：之後的掃描不必再解析 HTML', () async {
@@ -774,6 +857,93 @@ void main() {
     );
     expect(passages, isNotEmpty);
     expect(passages.first.text, contains('般若波羅蜜多心經'));
+  });
+
+  test('單字查詢會建段倒排，重搜命中一致', () async {
+    offlineScanIsolateOverride = true;
+    addTearDown(() => offlineScanIsolateOverride = null);
+    addTearDown(releaseSharedOfflineScanPool);
+    await seedVolumes(24);
+    expect(await buildOfflineIndexBatch(await targetsFor(24)), 24);
+
+    Future<OfflineScanProgress> run(String query) async {
+      final session = OfflineScanSession(query);
+      addTearDown(session.dispose);
+      await session.prepare();
+      session.start();
+      await _waitFor(() => session.finished && !session.scanning);
+      return session.current;
+    }
+
+    final first = await run('般');
+    expect(first.termHits, 24);
+    expect(first.hitVolumes, 24);
+    expect(first.results, hasLength(24));
+
+    final postings = Directory('${tempDir.path}/cbeta_sidx')
+        .listSync()
+        .whereType<File>()
+        .where((file) => file.path.endsWith('.cpi'))
+        .toList();
+    expect(postings, isNotEmpty);
+
+    // 第二次查同一個字，倒排已就位，結果必須與第一次完全相同。
+    final second = await run('般');
+    expect(second.termHits, first.termHits);
+    expect(second.hitVolumes, first.hitVolumes);
+    expect(second.results.length, first.results.length);
+    for (var index = 0; index < first.results.length; index++) {
+      expect(second.results[index].workId, first.results[index].workId);
+      expect(second.results[index].hitCount, first.results[index].hitCount);
+    }
+  });
+
+  test('詞組查詢建段倒排後，命中與逐卷掃描一致', () async {
+    await seedVolumes(24);
+    expect(await buildOfflineIndexBatch(await targetsFor(24)), 24);
+
+    Future<OfflineScanProgress> run(String query) async {
+      final session = OfflineScanSession(query);
+      addTearDown(session.dispose);
+      await session.prepare();
+      session.start();
+      await _waitFor(() => session.finished && !session.scanning);
+      return session.current;
+    }
+
+    // 先走主 isolate 兜底路徑（沒有倒排）取得基準。
+    final inline = await run('般若波羅蜜');
+    expect(inline.termHits, 24);
+    expect(inline.hitVolumes, 24);
+
+    offlineScanIsolateOverride = true;
+    addTearDown(() => offlineScanIsolateOverride = null);
+    addTearDown(releaseSharedOfflineScanPool);
+
+    final first = await run('般若波羅蜜');
+    expect(first.termHits, inline.termHits);
+    expect(first.hitVolumes, inline.hitVolumes);
+    expect(first.results, hasLength(inline.results.length));
+    for (var index = 0; index < inline.results.length; index++) {
+      expect(first.results[index].workId, inline.results[index].workId);
+      expect(first.results[index].hitCount, inline.results[index].hitCount);
+    }
+
+    final postings = Directory('${tempDir.path}/cbeta_sidx')
+        .listSync()
+        .whereType<File>()
+        .where((file) => file.path.endsWith('.cpi'))
+        .toList();
+    expect(postings, isNotEmpty);
+
+    // 倒排就位後重搜，結果必須與第一次完全相同。
+    final second = await run('般若波羅蜜');
+    expect(second.termHits, first.termHits);
+    expect(second.hitVolumes, first.hitVolumes);
+    for (var index = 0; index < first.results.length; index++) {
+      expect(second.results[index].workId, first.results[index].workId);
+      expect(second.results[index].hitCount, first.results[index].hitCount);
+    }
   });
 
   test('段清單可追加往返，尾部半截記錄會被忽略', () {

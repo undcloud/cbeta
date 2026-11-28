@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import '../common/app_log.dart';
 import 'cache.dart';
 import 'offline_scan.dart';
 import 'sidx_segment.dart';
@@ -64,6 +65,7 @@ class ScriptureIndexMaintenance {
   /// 重建；[shouldAbort] 讓呼叫端在離開頁面或取消時停手。
   Future<int> rebuildIndexes({
     void Function(int done, int total)? onProgress,
+    void Function(int done, int total)? onPostingsProgress,
     bool Function()? shouldAbort,
     Future<void> Function()? beforeBatch,
     int? batchSize,
@@ -94,7 +96,62 @@ class ScriptureIndexMaintenance {
       // 排死在解析 HTML 上。
       await Future<void>.delayed(Duration.zero);
     }
+    await _buildPostings(
+      targets,
+      shouldAbort: shouldAbort,
+      beforeBatch: beforeBatch,
+      onProgress: onPostingsProgress,
+      pool: pool,
+    );
     return built;
+  }
+
+  /// `.sidx` 都就位後再一次補齊段倒排。
+  ///
+  /// 不能按批建：同一段會被後面的批次再寫入新卷，逐批建會讓每段重建几十次。
+  /// 只在有 worker 池時預建；測試、網頁版留給第一次查詢的惰性建置。
+  Future<void> _buildPostings(
+    List<OfflineScanTarget> targets, {
+    bool Function()? shouldAbort,
+    Future<void> Function()? beforeBatch,
+    void Function(int done, int total)? onProgress,
+    OfflineScanPool? pool,
+  }) async {
+    if (kIsWeb || !offlineScanSupportsIsolate()) return;
+    if (shouldAbort != null && shouldAbort()) return;
+    String? sample;
+    final segmentIds = <int>{};
+    for (final target in targets) {
+      if (target.path.isEmpty) continue;
+      sample ??= target.path;
+      segmentIds.add(sidxSegmentId(target.work));
+    }
+    if (sample == null || segmentIds.isEmpty) return;
+    final scanPool = pool ?? sharedOfflineScanPool();
+    final ids = segmentIds.toList()..sort();
+    const chunk = 64;
+    // 建倒排的尖峰取決於同時存活的 worker：逐卷串流後每個 worker 的峰值
+    // 約為一段的壓縮位置，兩個就夠把全部段在幾十秒內跑完，再上去只是
+    // 把 scudo 高水位疊高。
+    final workers = math.min(2, math.max(1, Platform.numberOfProcessors));
+    await AppLog.debugHeapProfile('pre-postings');
+    try {
+      for (var start = 0; start < ids.length; start += chunk) {
+        if (shouldAbort != null && shouldAbort()) return;
+        if (beforeBatch != null) await beforeBatch();
+        if (shouldAbort != null && shouldAbort()) return;
+        await scanPool.runPostings(
+          OfflinePostingsBuildRequest(
+            samplePath: sample,
+            segmentIds: ids.sublist(start, math.min(start + chunk, ids.length)),
+          ),
+          workers,
+        );
+        onProgress?.call(math.min(start + chunk, ids.length), ids.length);
+      }
+    } finally {
+      await AppLog.debugHeapProfile('post-postings');
+    }
   }
 
   Future<int> _runBuildBatch(

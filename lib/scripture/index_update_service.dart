@@ -5,12 +5,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'index_maintenance.dart';
 import 'sidx_norm.dart';
+import 'sidx_postings.dart';
 
 /// 目前程式碼產生的索引格式；任一常數變動都會讓本機標記落後而觸發重建。
 ///
-/// 只取格式與正規化版本：段清單標頭也用這兩個版本判有效，改動
-/// `sidxFlagsApplied` 時必須同時遞增 `sidxNormVersion`，否則舊段不會失效。
-const int currentIndexVersion = sidxFormatVersion * 1000000 + sidxNormVersion;
+/// 段清單標頭仍只用 `sidxFormatVersion`／`sidxNormVersion` 判有效；倒排版本
+/// 併進來是為了讓升級時走一次背景維護，把缺的 `.cpi` 先建好，而不是等
+/// 第一次查詢在掃描命令裡逐段補。
+const int currentIndexVersion =
+    sidxFormatVersion * 100000000 +
+    sidxNormVersion * 100000 +
+    SidxPostings.version;
 
 /// 最後一次「完整走完全部經卷」時使用的索引版本。
 const String indexVersionPreferenceKey = 'cbeta_sidx_index_version';
@@ -210,6 +215,17 @@ class IndexUpdateService extends ChangeNotifier {
               done: done,
               total: total,
               message: '正在更新搜尋索引：$done/$total 卷',
+            ),
+          );
+        },
+        onPostingsProgress: (done, total) {
+          // 倒排按段建，與卷數不同；進度條留在滿格，訊息另外交代。
+          _setProgress(
+            IndexUpdateProgress(
+              phase: IndexUpdatePhase.running,
+              done: _progress.total,
+              total: _progress.total,
+              message: '正在建立段倒排：$done/$total 段',
             ),
           );
         },

@@ -1107,6 +1107,11 @@ class MirrorImporter extends ChangeNotifier {
             _notify();
           }
         },
+        onPostingsProgress: (done, total) {
+          _message = '正在建立段倒排：$done/$total 段';
+          _updateNotification();
+          _notify();
+        },
         batchSize: 64,
         pool: pool,
       );

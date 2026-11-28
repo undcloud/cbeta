@@ -122,6 +122,7 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
   bool _copyingLocalZip = false;
   bool _exportingLog = false;
   bool _savingLog = false;
+  bool _clearingLog = false;
 
   @override
   void dispose() {
@@ -466,6 +467,11 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
             icon: const Icon(Icons.save_alt_outlined, size: 18),
             label: Text(displayText('存到 Download（debug）', context)),
           ),
+          TextButton.icon(
+            onPressed: _clearingLog ? null : () => unawaited(_clearLogs()),
+            icon: const Icon(Icons.delete_outline_rounded, size: 18),
+            label: Text(displayText('刪除日誌（debug）', context)),
+          ),
         ],
       ),
       if (AppLog.filePath != null)
@@ -630,6 +636,54 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
       }
     } finally {
       if (mounted) setState(() => _savingLog = false);
+    }
+  }
+
+  /// debug 專用：清空磁碟上的日誌檔，減少事後複製／匯出時的 context 量。
+  Future<void> _clearLogs() async {
+    AppLog.op('log.clear');
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(displayText('刪除日誌（debug）', dialogContext)),
+        content: Text(
+          displayText(
+            '將清空 app.log、memory.log 與崩潰記錄（含輪替的舊檔）。'
+            '建議先匯出或存檔再刪除。',
+            dialogContext,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(displayText('取消', dialogContext)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(displayText('刪除', dialogContext)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _clearingLog = true);
+    try {
+      final freed = await AppLog.clearLogs();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(displayText('已刪除日誌（釋放 ${freed ~/ 1024} KB）', context)),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(displayText('刪除日誌失敗：$error', context))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _clearingLog = false);
     }
   }
 
@@ -1215,6 +1269,10 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
       onProgress: (done, total) {
         if (!mounted) return;
         setState(() => _indexStatus = '$head · 已重建 $done/$total 卷');
+      },
+      onPostingsProgress: (done, total) {
+        if (!mounted) return;
+        setState(() => _indexStatus = '$head · 正在建立段倒排 $done/$total 段');
       },
       shouldAbort: () => !mounted,
     );

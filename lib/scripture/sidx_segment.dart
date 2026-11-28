@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:path_provider/path_provider.dart';
 
 import 'sidx_norm.dart';
+import 'sidx_postings.dart';
 import 'sidx_store.dart';
 
 /// 段數固定，段號只由作品決定：同一部經的所有卷永遠落在同一段，
@@ -93,6 +94,14 @@ class SidxVolumeScanFacts {
   final int matches;
   final String linehead;
   final String title;
+}
+
+/// 倒排查詢只補「命中卷的標題與第一處行首」，不含命中數。
+class SidxVolumePrefix {
+  const SidxVolumePrefix({required this.title, required this.linehead});
+
+  final String title;
+  final String linehead;
 }
 
 /// 一段的旁車清單。同一卷在追加式檔案裡可能出現多次，只保留最後一筆。
@@ -198,6 +207,10 @@ class SidxSegmentStore {
       '${await directoryPath()}${Platform.pathSeparator}'
       '${_segmentFileStem(id)}.csm';
 
+  Future<String> postingsPath(int id) async =>
+      '${await directoryPath()}${Platform.pathSeparator}'
+      '${_segmentFileStem(id)}.cpi';
+
   /// 讀取一段的清單；檔案不存在或版本不符時回傳 null（呼叫端重建）。
   Future<SidxSegmentMeta?> readMeta(int id) async {
     if (kIsWeb) return null;
@@ -252,6 +265,90 @@ class SidxSegmentStore {
       return reader;
     } catch (_) {
       return null;
+    }
+  }
+
+  /// 打開一段的倒排；不存在或損毀時回傳 null。
+  Future<SidxPostings?> openPostings(int id) async {
+    if (kIsWeb) return null;
+    try {
+      final path = await postingsPath(id);
+      final file = File(path);
+      final stat = blockingIo ? file.statSync() : await file.stat();
+      if (stat.type != FileSystemEntityType.file) return null;
+      final modified = stat.modified.millisecondsSinceEpoch;
+      final cached = _postingsCache.remove(path);
+      if (cached != null) {
+        if (cached.size == stat.size && cached.modified == modified) {
+          _postingsCache[path] = cached;
+          return cached.postings;
+        }
+        cached.postings.close();
+      }
+      final handle = blockingIo ? file.openSync() : await file.open();
+      final postings = SidxPostings.openSync(handle);
+      if (postings == null || postings.segmentId != id) {
+        postings?.close();
+        if (postings == null) {
+          try {
+            handle.closeSync();
+          } catch (_) {}
+        }
+        return null;
+      }
+      _postingsCache[path] = _PostingsCacheEntry(
+        postings,
+        size: stat.size,
+        modified: modified,
+      );
+      while (_postingsCache.length > _postingsCacheLimit) {
+        _postingsCache.remove(_postingsCache.keys.first)?.postings.close();
+      }
+      return postings;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 取得（必要時現場建置）一段的倒排。
+  ///
+  /// 建置要把整段正文讀一遍，只在背景 worker 裡做；主 isolate 或搶不到
+  /// `.cpilock` 時回傳 null，呼叫端退回原本的逐卷掃描。[force] 用在
+  /// 現有倒排已大面積過期時：跳過「檔案還讀得到就沿用」的短路，直接重建。
+  Future<SidxPostings?> ensurePostings(
+    int id,
+    SidxSegmentMeta meta, {
+    bool force = false,
+  }) async {
+    if (kIsWeb || meta.entries.isEmpty) return null;
+    File? lock;
+    try {
+      lock = await _acquireLock(
+        id,
+        const Duration(seconds: 2),
+        suffix: 'cpilock',
+      );
+      if (lock == null) return null;
+      final existing = force ? null : await openPostings(id);
+      if (existing != null) return existing;
+      final reader = await openReader(id);
+      if (reader == null) return null;
+      final bytes = await buildSidxPostingsForSegment(
+        segmentId: id,
+        meta: meta,
+        reader: reader,
+      );
+      if (bytes == null) return null;
+      final path = await postingsPath(id);
+      final temporary = File('$path.tmp');
+      await temporary.writeAsBytes(bytes, flush: true);
+      await temporary.rename(path);
+      _invalidatePostings(id);
+      return await openPostings(id);
+    } catch (_) {
+      return null;
+    } finally {
+      await _releaseLock(lock);
     }
   }
 
@@ -319,7 +416,10 @@ class SidxSegmentStore {
         final name = entity.path;
         if (!name.endsWith('.csb') &&
             !name.endsWith('.csm') &&
-            !name.endsWith('.lock')) {
+            !name.endsWith('.cpi') &&
+            !name.endsWith('.cpi.tmp') &&
+            !name.endsWith('.lock') &&
+            !name.endsWith('.cpilock')) {
           continue;
         }
         try {
@@ -333,10 +433,14 @@ class SidxSegmentStore {
     }
   }
 
-  Future<File?> _acquireLock(int id, Duration timeout) async {
+  Future<File?> _acquireLock(
+    int id,
+    Duration timeout, {
+    String suffix = 'lock',
+  }) async {
     final directory = await directoryPath();
     final file = File(
-      '$directory${Platform.pathSeparator}${_segmentFileStem(id)}.lock',
+      '$directory${Platform.pathSeparator}${_segmentFileStem(id)}.$suffix',
     );
     final deadline = DateTime.now().add(timeout);
     while (true) {
@@ -361,7 +465,8 @@ class SidxSegmentStore {
     }
   }
 
-  Future<void> _releaseLock(File lock) async {
+  Future<void> _releaseLock(File? lock) async {
+    if (lock == null) return;
     try {
       if (await lock.exists()) await lock.delete();
     } catch (_) {
@@ -552,6 +657,293 @@ class SidxSegmentReader {
     } catch (_) {
       return null;
     }
+  }
+
+  /// 建倒排時讀整卷正文；回傳的正文是共用緩衝的視圖，呼叫端必須在下一次
+  /// 讀取前用完（[buildSidxPostingsForSegment] 讀完立刻同步統計，符合約定）。
+  Future<SidxScanVolume?> readVolumeForPostings(SidxSegmentEntry entry) {
+    final next = _gate.then((_) => _readVolumeForPostings(entry));
+    _gate = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  Future<SidxScanVolume?> _readVolumeForPostings(SidxSegmentEntry entry) async {
+    try {
+      final Uint8List bytes;
+      if (_blockingIo) {
+        final scratch = _scratchFor(entry.byteLength);
+        if (scratch != null) {
+          _file.setPositionSync(entry.offset);
+          final read = _file.readIntoSync(scratch);
+          if (read != entry.byteLength) return null;
+          bytes = scratch;
+        } else {
+          _file.setPositionSync(entry.offset);
+          bytes = _file.readSync(entry.byteLength);
+        }
+      } else {
+        await _file.setPosition(entry.offset);
+        bytes = await _file.read(entry.byteLength);
+      }
+      if (bytes.length != entry.byteLength) return null;
+      debugSidxBodyReads += 1;
+      debugSidxBodyBytes += bytes.length;
+      final volume = decodeSidxForScan(
+        bytes,
+        work: entry.work,
+        juan: entry.juan,
+      );
+      if (volume == null || volume.sourceStamp != entry.sourceStamp) {
+        return null;
+      }
+      return volume;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 倒排命中後只讀「標頭 + 標題 + 行定位表 + 行首池」。
+  ///
+  /// 這些段在正文之前、位置連續，一次區塊讀進共用緩衝後在記憶體裡做二分
+  /// 搜尋。以前每卷要十幾次 setPosition/read，常用字一輪幾萬卷就是幾十萬
+  /// 次系統呼叫；現在固定兩次（標頭 + 區塊），讀入量也只有幾百 KB。
+  Future<SidxVolumePrefix?> prefixFacts(
+    SidxSegmentEntry entry,
+    int firstOffset,
+  ) {
+    final next = _gate.then((_) => _readPrefixFacts(entry, firstOffset));
+    _gate = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  /// 倒排命中後只需要標題的情況：讀標頭與標題欄，不碰行定位表與行首池。
+  ///
+  /// 離線結果卡不顯示行首，若仍走 [prefixFacts] 就會為每一部命中的卷多讀
+  /// 幾十 KB（一輪七千卷就是數百 MB 的隱形 I/O）。標題按卷與戳記在
+  /// isolate 內快取，連續查詢同一批常用字時幾乎不再讀檔。
+  Future<String?> titleFacts(SidxSegmentEntry entry) {
+    final cached = _titleCache[entry.key];
+    if (cached != null &&
+        cached.stamp == entry.sourceStamp &&
+        cached.offset == entry.offset) {
+      return Future<String?>.value(cached.title);
+    }
+    final next = _gate.then((_) => _readTitle(entry));
+    _gate = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  /// 標題欄位異常長時放棄快取，避免一份壞索引把字串池撐大。
+  static const int _titleReadLimitBytes = 8 * 1024;
+
+  Future<String?> _readTitle(SidxSegmentEntry entry) async {
+    try {
+      debugSidxTitleReads += 1;
+      debugSidxTitleBytes += sidxHeaderSize;
+      final header = await _readRange(entry.offset, sidxHeaderSize);
+      if (header.length != sidxHeaderSize) return null;
+      final layout = decodeSidxPrefixLayout(header);
+      if (layout == null || layout.sourceStamp != entry.sourceStamp) {
+        return null;
+      }
+      var title = '';
+      if (layout.titleLength > 0 &&
+          layout.titleLength <= _titleReadLimitBytes) {
+        final bytes = await _readRange(
+          entry.offset + layout.titleOffset,
+          layout.titleLength,
+        );
+        if (bytes.length != layout.titleLength) return null;
+        debugSidxTitleReads += 1;
+        debugSidxTitleBytes += bytes.length;
+        title = utf8.decode(bytes, allowMalformed: true);
+      }
+      _rememberTitle(entry, title);
+      return title;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _rememberTitle(SidxSegmentEntry entry, String title) {
+    _titleCache.remove(entry.key);
+    _titleCache[entry.key] = _TitleCacheEntry(
+      entry.sourceStamp,
+      entry.offset,
+      title,
+    );
+    while (_titleCache.length > _titleCacheLimit) {
+      _titleCache.remove(_titleCache.keys.first);
+    }
+  }
+
+  /// 標頭到標題結束的跨距上限；超過就退回逐段小讀，避免異常索引把整段
+  /// 拉進記憶體。
+  static const int _prefixSpanLimitBytes = 512 * 1024;
+
+  Future<SidxVolumePrefix?> _readPrefixFacts(
+    SidxSegmentEntry entry,
+    int firstOffset,
+  ) async {
+    try {
+      final header = await _readRange(entry.offset, sidxHeaderSize);
+      if (header.length != sidxHeaderSize) return null;
+      final layout = decodeSidxPrefixLayout(header);
+      if (layout == null || layout.sourceStamp != entry.sourceStamp) {
+        return null;
+      }
+      final spanLength = layout.titleOffset + layout.titleLength;
+      if (spanLength < sidxHeaderSize || spanLength > _prefixSpanLimitBytes) {
+        return await _readPrefixFactsScalar(entry, layout, firstOffset);
+      }
+      final span = await _readSpan(entry.offset, spanLength);
+      if (span == null) return null;
+      return _prefixFromSpan(span, layout, firstOffset);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  SidxVolumePrefix _prefixFromSpan(
+    Uint8List span,
+    SidxPrefixLayout layout,
+    int firstOffset,
+  ) {
+    var title = '';
+    if (layout.titleLength > 0) {
+      title = utf8.decode(
+        Uint8List.sublistView(
+          span,
+          layout.titleOffset,
+          layout.titleOffset + layout.titleLength,
+        ),
+        allowMalformed: true,
+      );
+    }
+    var linehead = '';
+    if (layout.lineCount > 0) {
+      final data = ByteData.sublistView(span);
+      var low = 0;
+      var high = layout.lineCount - 1;
+      while (low < high) {
+        final middle = (low + high + 1) >> 1;
+        final byteOffset = data.getUint32(
+          layout.lineTableOffset + middle * sidxLineRecordSize,
+          Endian.little,
+        );
+        if (byteOffset <= firstOffset) {
+          low = middle;
+        } else {
+          high = middle - 1;
+        }
+      }
+      final recordOffset = layout.lineTableOffset + low * sidxLineRecordSize;
+      if (data.getUint32(recordOffset, Endian.little) <= firstOffset) {
+        final headOffset = data.getUint32(recordOffset + 12, Endian.little);
+        final headLength = data.getUint16(recordOffset + 16, Endian.little);
+        if (headLength > 0 &&
+            headOffset + headLength <= layout.headPoolLength) {
+          linehead = utf8.decode(
+            Uint8List.sublistView(
+              span,
+              layout.headPoolOffset + headOffset,
+              layout.headPoolOffset + headOffset + headLength,
+            ),
+            allowMalformed: true,
+          );
+        }
+      }
+    }
+    return SidxVolumePrefix(title: title, linehead: linehead);
+  }
+
+  /// 跨距異常時的退路：逐段小讀，語義與舊版完全相同。
+  Future<SidxVolumePrefix?> _readPrefixFactsScalar(
+    SidxSegmentEntry entry,
+    SidxPrefixLayout layout,
+    int firstOffset,
+  ) async {
+    var title = '';
+    if (layout.titleLength > 0) {
+      final bytes = await _readRange(
+        entry.offset + layout.titleOffset,
+        layout.titleLength,
+      );
+      if (bytes.length != layout.titleLength) return null;
+      title = utf8.decode(bytes, allowMalformed: true);
+    }
+    var linehead = '';
+    if (layout.lineCount > 0) {
+      var low = 0;
+      var high = layout.lineCount - 1;
+      while (low < high) {
+        final middle = (low + high + 1) >> 1;
+        final record = await _readRange(
+          entry.offset + layout.lineTableOffset + middle * sidxLineRecordSize,
+          sidxLineRecordSize,
+        );
+        if (record.length != sidxLineRecordSize) return null;
+        final byteOffset = ByteData.sublistView(
+          record,
+        ).getUint32(0, Endian.little);
+        if (byteOffset <= firstOffset) {
+          low = middle;
+        } else {
+          high = middle - 1;
+        }
+      }
+      final record = await _readRange(
+        entry.offset + layout.lineTableOffset + low * sidxLineRecordSize,
+        sidxLineRecordSize,
+      );
+      if (record.length != sidxLineRecordSize) return null;
+      final recordData = ByteData.sublistView(record);
+      if (recordData.getUint32(0, Endian.little) <= firstOffset) {
+        final headOffset = recordData.getUint32(12, Endian.little);
+        final headLength = recordData.getUint16(16, Endian.little);
+        if (headLength > 0 &&
+            headOffset + headLength <= layout.headPoolLength) {
+          final bytes = await _readRange(
+            entry.offset + layout.headPoolOffset + headOffset,
+            headLength,
+          );
+          if (bytes.length != headLength) return null;
+          linehead = utf8.decode(bytes, allowMalformed: true);
+        }
+      }
+    }
+    return SidxVolumePrefix(title: title, linehead: linehead);
+  }
+
+  /// worker 內用共用掃描緩衝讀一段；主 isolate 非同步讀則另配（不能共用
+  /// 靜態緩衝，多個讀取器可能交錯）。
+  Future<Uint8List?> _readSpan(int offset, int length) async {
+    if (length <= 0) return Uint8List(0);
+    if (_blockingIo) {
+      final scratch = _scratchFor(length);
+      if (scratch != null) {
+        _file.setPositionSync(offset);
+        final read = _file.readIntoSync(scratch);
+        if (read != length) return null;
+        return scratch;
+      }
+      _file.setPositionSync(offset);
+      final bytes = _file.readSync(length);
+      return bytes.length == length ? bytes : null;
+    }
+    await _file.setPosition(offset);
+    final bytes = await _file.read(length);
+    return bytes.length == length ? bytes : null;
+  }
+
+  Future<Uint8List> _readRange(int offset, int length) async {
+    if (length <= 0) return Uint8List(0);
+    if (_blockingIo) {
+      _file.setPositionSync(offset);
+      return _file.readSync(length);
+    }
+    await _file.setPosition(offset);
+    return _file.read(length);
   }
 
   static SidxVolumeScanFacts _factsFor(
@@ -813,6 +1205,52 @@ final LinkedHashMap<String, SidxSegmentReader> _readerCache = LinkedHashMap();
 /// 2 核裝置上每個 worker 會分到 128 段，留一點餘裕避免同一次掃描內重開。
 const int _readerCacheLimit = 160;
 
+class _TitleCacheEntry {
+  const _TitleCacheEntry(this.stamp, this.offset, this.title);
+
+  final int stamp;
+  final int offset;
+  final String title;
+}
+
+/// 倒排命中卷的標題快取：一輪常用字約七千卷，8192 條足以涵蓋，
+/// 每個字串幾十 Byte，常駐池跨查詢重用時不必重讀標頭與標題欄。
+final LinkedHashMap<String, _TitleCacheEntry> _titleCache = LinkedHashMap();
+const int _titleCacheLimit = 8192;
+
+/// 診斷計數：倒排命中後補標題的讀取次數與位元組數。
+int debugSidxTitleReads = 0;
+int debugSidxTitleBytes = 0;
+
+class _PostingsCacheEntry {
+  const _PostingsCacheEntry(
+    this.postings, {
+    required this.size,
+    required this.modified,
+  });
+
+  final SidxPostings postings;
+  final int size;
+  final int modified;
+}
+
+final LinkedHashMap<String, _PostingsCacheEntry> _postingsCache =
+    LinkedHashMap();
+
+/// 倒排也占檔案控制代碼；同一個 worker 一次查詢只會碰到自己那一批段，
+/// 快取 64 段就足以跨塊重用，不必和段正文的 160 個名額疊上去。
+const int _postingsCacheLimit = 64;
+
+void _invalidatePostings(int id) {
+  final stem = _segmentFileStem(id);
+  final removed = _postingsCache.keys
+      .where((path) => path.endsWith('$stem.cpi'))
+      .toList();
+  for (final path in removed) {
+    _postingsCache.remove(path)?.postings.close();
+  }
+}
+
 SidxSegmentReader? _rememberReader(String path) {
   final cached = _readerCache.remove(path);
   if (cached == null) return null;
@@ -825,8 +1263,26 @@ void clearSidxSegmentCaches() {
     reader.closeSync();
   }
   _readerCache.clear();
+  for (final entry in _postingsCache.values) {
+    entry.postings.close();
+  }
+  _postingsCache.clear();
   _metaCache.clear();
   _metaCacheBytes = 0;
+  _titleCache.clear();
+  SidxSegmentReader._scanScratch = null;
+}
+
+/// 掃描收尾用：只關掉段正文的控制代碼、丟掉掃描緩衝。
+///
+/// 清單、倒排、標題都快取都帶檔案的 size+mtime（或戳記）驗證，檔案被重建後
+/// 下一次讀到會自己重讀，留著跨查詢重用是安全的；每輪清空再重讀一輪
+/// （清單 5MB/worker、倒排句柄重開）才是收尾後 RSS 仍往上爬的主因。
+void trimSidxScanState() {
+  for (final reader in _readerCache.values) {
+    reader.closeSync();
+  }
+  _readerCache.clear();
   SidxSegmentReader._scanScratch = null;
 }
 
@@ -842,6 +1298,12 @@ void clearSidxSegmentCaches() {
   int metaBytes,
   int scratchBytes,
   int readers,
+  int postingsGroups,
+  int postingsVolumes,
+  int postingsBytes,
+  int postingsBuilds,
+  int titleReads,
+  int titleBytes,
 })
 debugSidxScanStats() => (
   rangeReads: debugSidxRangeReads,
@@ -851,4 +1313,10 @@ debugSidxScanStats() => (
   metaBytes: _metaCacheBytes,
   scratchBytes: SidxSegmentReader._scanScratch?.length ?? 0,
   readers: _readerCache.length,
+  postingsGroups: debugSidxPostingsGroups,
+  postingsVolumes: debugSidxPostingsVolumes,
+  postingsBytes: debugSidxPostingsReadBytes,
+  postingsBuilds: debugSidxPostingsBuilds,
+  titleReads: debugSidxTitleReads,
+  titleBytes: debugSidxTitleBytes,
 );

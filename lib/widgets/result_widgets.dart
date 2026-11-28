@@ -1,6 +1,6 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart' hide Text;
+import 'package:flutter/rendering.dart'
+    show RenderAbstractViewport, RenderSliver;
 import '../scripture/models.dart';
 import '../search/candidates.dart';
 import '../search/history.dart';
@@ -367,6 +367,8 @@ class WorkStickyHeader extends StatefulWidget {
     required this.onPassageTap,
     required this.workKey,
     required this.isExpanded,
+    required this.expandedJuan,
+    required this.onJuanTap,
     required this.onExpansionChanged,
     required this.scrollController,
   });
@@ -377,6 +379,12 @@ class WorkStickyHeader extends StatefulWidget {
   onPassageTap;
   final String workKey;
   final bool isExpanded;
+
+  /// 目前展開的卷（由父層統一管理，保證同一時刻全畫面最多只有一部經的一卷）。
+  final String? expandedJuan;
+
+  /// 點擊其他卷的標題列：父層切到這一卷（展開那一卷、收起先前的）。
+  final ValueChanged<String> onJuanTap;
   final ValueChanged<bool> onExpansionChanged;
   final ScrollController scrollController;
 
@@ -384,52 +392,41 @@ class WorkStickyHeader extends StatefulWidget {
   State<WorkStickyHeader> createState() => _WorkStickyHeaderState();
 }
 
-const double _headerTitleFontSize = 16;
-const double _headerDescriptionFontSize = 12;
-const double _headerLineHeight = 1.25;
-const double _headerVerticalPadding = 20;
-
-const TextStyle _headerTitleStyle = TextStyle(
-  color: Color(0xFF176B67),
-  fontWeight: FontWeight.w700,
-  fontSize: _headerTitleFontSize,
-  height: _headerLineHeight,
-);
-
-const TextStyle _headerDescriptionStyle = TextStyle(
-  color: Color(0xFF687671),
-  fontSize: _headerDescriptionFontSize,
-  height: _headerLineHeight,
-);
-
-/// 量一次單行文字在目前字型與字級下實際佔的高度。
-///
-/// 收起的 header 只有 minExtent 這麼高，用 fontSize × height 估行高在 CJK
-/// 後備字型上會少算（真機曾溢出 1.1px）；TextPainter 與實際繪製走同一套
-/// 字型量測，直接取段落高度。
-double _measureHeaderLine(BuildContext context, String text, TextStyle style) {
-  final painter = TextPainter(
-    text: TextSpan(
-      text: text,
-      style: DefaultTextStyle.of(context).style.merge(style),
-    ),
-    maxLines: 1,
-    textDirection: Directionality.of(context),
-    textScaler: MediaQuery.textScalerOf(context),
-    locale: Localizations.maybeLocaleOf(context),
-  )..layout();
-  final height = painter.height;
-  painter.dispose();
-  return height;
-}
-
 class _WorkStickyHeaderState extends State<WorkStickyHeader>
     with AutomaticKeepAliveClientMixin {
   bool _childrenBuilt = false;
   final _headerKey = GlobalKey();
 
+  /// 掛在 `SliverMainAxisGroup` 上：換卷／收起時用它的 render sliver 算捲動目標。
+  /// 經級標頭釘選時子節點可能不在繪製範圍（`_headerKey.currentContext` 為 null），
+  /// 但群組本身在互動當下一定有 geometry，靠它才能穩定捲回頂部。
+  final _groupKey = GlobalKey();
+
+  /// 展開卷的命中列分頁；同一時刻只有一卷展開，換卷時重置。
+  int _visiblePassages = resultSectionPageSize;
+
+  /// 用戶剛點過、期待釘在經級標頭下方的卷（null＝剛收起卷，釘回群組頂）。
+  /// 選中卷的摘要是非同步解析的（`_expandOfflineJuan`），點擊當下它下方
+  /// 可能只有幾十 px 的占位，捲動目標超過 `maxScrollExtent` 被 clamp 回來，
+  /// 選中卷前面的摺疊卷列會露在上方。摘要（或更後的卷列）陸續落地時，
+  /// `didUpdateWidget` 的 post-frame 重算目標再滑一次，直到真正到位。
+  String? _pendingRevealJuan;
+  bool _pendingReveal = false;
+
+  /// 登記 pending 時停在的捲動位置（被 clamp 後的實際值）。摘要落地後若
+  /// 用戶已自己滑走（位置 ≠ 這個值），就放棄補滑，不把視窗強拉回去。
+  double _pendingRevealAt = double.nan;
+
   @override
   bool get wantKeepAlive => widget.isExpanded;
+
+  @override
+  void initState() {
+    super.initState();
+    // 父層可能在第一次 build 就把這一經設成展開（用戶點開的經正好是新放行
+    // 的最后一項），這時不會再走 onToggle／didUpdateWidget，必須直接視為已建立。
+    _childrenBuilt = widget.isExpanded;
+  }
 
   @override
   void didUpdateWidget(WorkStickyHeader oldWidget) {
@@ -437,23 +434,197 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
     if (widget.isExpanded && !_childrenBuilt) {
       setState(() => _childrenBuilt = true);
     }
-    // 当从展开变为折叠时，滚动到 header 位置
-    if (oldWidget.isExpanded && !widget.isExpanded) {
+    // 經級收起時把卡片釘回視窗頂部（換卷的捲動由 `onTap` 同步處理，見
+    // `handleJuanTap`）。默認展開（oldWidget.isExpanded=false）不搶捲動。
+    final workCollapsed = oldWidget.isExpanded && !widget.isExpanded;
+    if (workCollapsed) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _scrollToHeader();
+        _revealActiveJuan();
       });
     }
+    // 展開時卷清單是本次才建立（`_childrenBuilt`）：`onToggle` 同步跳時目標
+    // 幾何可能還不含新卷列，或摘要尚未落地被 clamp。重建後 post-frame 再算
+    // 一次，沒到位就補滑（同樣處理「點經名沒置頂」）。
+    final workExpanded = !oldWidget.isExpanded && widget.isExpanded;
+    if (workExpanded && _pendingReveal) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _finishPendingReveal();
+      });
+    }
+    // 切到另一卷：命中列分頁從第一頁重新開始。
+    if (oldWidget.expandedJuan != widget.expandedJuan) {
+      _visiblePassages = resultSectionPageSize;
+    }
+    // 換卷／收起後群組高度會變（舊卷摘要移除、新卷摘要非同步補回）；
+    // 點擊當下的同步跳若被 maxScrollExtent clamp 過，結果仍停在「選中卷
+    // 上方露著前幾卷」的位置。每次重建後 post-frame 再算一次目標，
+    // 內容變高就補滑到位（用戶回報：選卷9 時 1~8 卷標題還在上面）。
+    if (_pendingReveal) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _finishPendingReveal();
+      });
+    }
+  }
+
+  /// 經級標頭高度（`_WorkStickyHeaderDelegate.maxExtent`）。
+  ///
+  /// 隨系統字級放大：裝置字級 >1 時固定 60/80 會裝不下縮放後的標題+
+  /// 描述（實測日誌 `A RenderFlex overflowed by 9.0 pixels`，result_widgets
+  /// 的標頭 Column），釘選後溢出的不透明表頭蓋住選中卷/命中首列，看起來
+  /// 就是「跳转位置不正確」。字級 1.0 時與舊固定值完全相同。
+  double get _textScale =>
+      MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 3.0);
+
+  double get _workHeaderExtent =>
+      (widget.result.description.isEmpty ? 60 : _workHeaderDescExtent) *
+      _textScale;
+
+  static const double _workHeaderDescExtent = 80;
+
+  /// 經級標頭**釘選時**實際佔據的高度（`_WorkStickyHeaderDelegate.minExtent`，
+  /// 含字級縮放）。不透明、蓋滿螢幕 0..pin，選中卷之前的摺疊卷列捲進來後
+  /// 正好被它遮住。
+  double get _workHeaderPinExtent => 60 * _textScale;
+
+  /// 卷級標頭列高度（`_JuanHeaderDelegate`／`_JuanHeaderRow` 共用，含字級
+  /// 縮放：行高 40*s + 下邊距 4）。跳轉目標用它乘選中卷前的卷列數，必須
+  /// 和實際渲染高度一致，否則大字級下釘頂位置差幾十 px（用戶回報「跳转
+  /// 位置不正確」）。
+  double get _juanRowExtent => 40 * _textScale + 4;
+
+  /// 指定卷在卷清單裡的序號（前面有幾個摺疊卷列）；null／找不到＝0。
+  int _indexOfJuan(String? key) {
+    if (key == null) return 0;
+    final juans = _juanSections();
+    for (var index = 0; index < juans.length; index++) {
+      if (juans[index].key == key) return index;
+    }
+    return 0;
+  }
+
+  /// 讓選中卷釘在經級標頭正下方所需的捲動位置（**未 clamp**，用目前幾何算）。
+  ///
+  /// 經級標頭 pinned 後只佔 `minExtent`（60px）且不透明（`Material(cardColor)`
+  /// 蓋滿 0..60），選中卷之前那幾條 44px 卷列捲進來後落在 0..60 被它蓋住，
+  /// **不需要**再往上多推一個標頭高。選中卷標頭的自然群組內頂部＝
+  /// `maxExtent + activeIndex*44`，要讓它釘到經級標頭下緣（螢幕 y=60），
+  /// 捲動量只需 `groupTop + (maxExtent - minExtent) + activeIndex*44`。
+  ///
+  /// 若像舊版那樣加上整個 `_workHeaderExtent`（60/80），選中卷標頭仍會被釘到
+  /// y=60（看起來對），但**它下方的命中內容會多捲一個標頭高（~60px≈一兩行）**、
+  /// 藏到釘選標頭後面，使用者得再往下滑一兩行才看到第一筆命中（用戶回報
+  /// 「上滑過頭」，不限最後一卷、中間卷也必現）。
+  ///
+  /// 群組上方的內容（經目／字典分區、前面的作品）不隨換卷改變，群組頂在
+  /// 換卷前後相同；`(maxExtent-minExtent)` 與 `activeIndex*44` 都與哪一卷展開
+  /// 無關，所以可以在點擊當下、重建之前就同步 `jumpTo`——post-frame 會先畫一幀
+  /// 「舊位置＋新高度」的內容再折回（闪烁），同步跳則那一幀不出現。選中卷本身／
+  /// 之後的內容會隨摘要非同步落地變高變矮，只影響 `maxScrollExtent`（目標可能
+  /// 被 clamp），由 `_finishPendingReveal` 在內容補齊後再滑到位。
+  double? _revealRawTarget(String? activeKey) {
+    final groupContext = _groupKey.currentContext;
+    if (groupContext == null) return null;
+    final groupObject = groupContext.findRenderObject();
+    if (groupObject is! RenderSliver || !groupObject.attached) return null;
+    final viewport = RenderAbstractViewport.maybeOf(groupObject);
+    if (viewport == null || !widget.scrollController.hasClients) return null;
+    final groupTop = viewport.getOffsetToReveal(groupObject, 0).offset;
+    // 沒有展開卷（整部經收起）：釘回群組頂即可，不加任何標頭內縮。
+    if (activeKey == null) return groupTop;
+    final activeIndex = _indexOfJuan(activeKey);
+    final headerInset = _workHeaderExtent - _workHeaderPinExtent;
+    return groupTop + headerInset + activeIndex * _juanRowExtent;
+  }
+
+  /// `_revealRawTarget` 再 clamp 到目前可捲範圍。
+  double? _revealTargetFor(String? activeKey) {
+    final raw = _revealRawTarget(activeKey);
+    if (raw == null) return null;
+    final position = widget.scrollController.position;
+    return raw.clamp(position.minScrollExtent, position.maxScrollExtent);
+  }
+
+  /// 卷列點擊：先同步跳到選中卷（消闪烁、把前面的摺疊卷列藏到經級標頭後），
+  /// 再通知父層切換狀態，並登記 pending——摘要非同步落地後由
+  /// `_finishPendingReveal` 補滑到位。newActive 與父層 `onJuanTap` 的 toggle 一致。
+  void _handleJuanTap(String key) {
+    final newActive = widget.expandedJuan == key ? null : key;
+    final target = _revealTargetFor(newActive);
+    if (target != null) widget.scrollController.jumpTo(target);
+    _pendingRevealJuan = newActive;
+    _pendingReveal = target != null;
+    _pendingRevealAt = target ?? double.nan;
+    widget.onJuanTap(key);
+  }
+
+  /// 重建後補滑：內容（選中卷摘要／更後的卷列）變高讓目標變得可達時，
+  /// 把被 clamp 的捲動位置推到真正到位；仍不夠高就留著 pending 等下一批
+  /// 內容落地。
+  ///
+  /// 「用戶已自己滑走」的判定：位置既不在上次停靠的點（`_pendingRevealAt`）、
+  /// 也不貼著當前 `maxScrollExtent`（群組驟短時 Flutter 自己會把位置 clamp
+  /// 到 max，那不是用戶動過）→ 放棄補滑，不把視窗強拉回去。
+  void _finishPendingReveal() {
+    if (!mounted || !_pendingReveal) return;
+    // 整部經收起：舊 pending 作廢（收起由 workCollapsed 分支兜底）。
+    if (!widget.isExpanded) {
+      _pendingReveal = false;
+      return;
+    }
+    final raw = _revealRawTarget(_pendingRevealJuan);
+    if (raw == null || !widget.scrollController.hasClients) {
+      _pendingReveal = false;
+      return;
+    }
+    final position = widget.scrollController.position;
+    final untouched =
+        (position.pixels - _pendingRevealAt).abs() <= 1 ||
+        (position.pixels - position.maxScrollExtent).abs() <= 1;
+    if (!untouched) {
+      _pendingReveal = false;
+      return;
+    }
+    final target = raw.clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if ((target - position.pixels).abs() > 1) {
+      widget.scrollController.jumpTo(target);
+    }
+    _pendingRevealAt = target;
+    // 目標已可達（沒被 clamp）→ 收工；否則留 pending 等下批內容。
+    if ((target - raw).abs() < 1) _pendingReveal = false;
+  }
+
+  /// 把「選中的那一卷」直接釘在經級標頭下方，並讓它上方的摺疊卷列捲到
+  /// 經級標頭之後（被不透明的經級標頭蓋住），只留經級標頭＋選中卷標頭。
+  ///
+  /// 兩個問題一起解：
+  /// 1. **闪烁**——用 `jumpTo`（瞬間到位）取代 `animateTo`，不會先掃過中間
+  ///    的其他經文再折回。
+  /// 2. **選中卷上方還有摺疊卷列**——目標不是群組頂（那會讓選中卷排在
+  ///    前面幾條摺疊卷列之後、甚至疊在經級標頭上），而是「經級標頭高度 ＋
+  ///    選中卷之前的摺疊卷列總高」，把那些卷列推到經級標頭之上藏起來。
+  ///
+  /// 經級收起後的兜底：釘回群組頂（換卷已由 `_handleJuanTap` 同步處理）。
+  void _revealActiveJuan() {
+    if (!mounted) return;
+    _pendingReveal = false;
+    final target = _revealTargetFor(null);
+    if (target == null) {
+      _scrollToHeader();
+      return;
+    }
+    final position = widget.scrollController.position;
+    if ((target - position.pixels).abs() < 1) return;
+    widget.scrollController.jumpTo(target);
   }
 
   void _scrollToHeader() {
     final context = _headerKey.currentContext;
     if (context != null) {
-      Scrollable.ensureVisible(
-        context,
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeInOut,
-        alignment: 0.0,
-      );
+      // 瞬時到位：動畫掃過中間內容會造成闪烁。
+      Scrollable.ensureVisible(context, alignment: 0.0);
     }
   }
 
@@ -461,39 +632,37 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
   Widget build(BuildContext context) {
     super.build(context);
 
-    final title = widget.result.title;
-    final description = widget.result.description;
-    // 收起後 header 只剩 minExtent，標題＋說明兩行在 CJK 字型與放大字級下
-    // 會超過原本固定的 60px；高度直接用量出來的行高，不再假設行距。
-    final contentExtent =
-        _headerVerticalPadding +
-        _measureHeaderLine(context, title, _headerTitleStyle) +
-        (description.isEmpty
-            ? 0.0
-            : _measureHeaderLine(
-                context,
-                description,
-                _headerDescriptionStyle,
-              )) +
-        2;
-    final minExtent = math.max(60.0, contentExtent);
-    final maxExtent = description.isEmpty
-        ? math.max(60.0, contentExtent)
-        : math.max(80.0, contentExtent);
+    final juans = _juanSections();
+    // 同一時刻最多只展開一部經的一卷：展開哪一卷完全由父層的
+    // `expandedJuan` 決定（null＝本部的卷全部收起）。
+    final activeJuan = widget.isExpanded ? widget.expandedJuan : null;
 
     return SliverMainAxisGroup(
+      key: _groupKey,
       slivers: [
         SliverPersistentHeader(
           pinned: true,
           delegate: _WorkStickyHeaderDelegate(
             headerKey: _headerKey,
-            title: title,
-            description: description,
+            title: widget.result.title,
+            description: widget.result.description,
             isExpanded: widget.isExpanded,
-            minExtent: minExtent,
-            maxExtent: maxExtent,
+            scale: _textScale,
             onToggle: () {
               final newExpanded = !widget.isExpanded;
+              // 點經名：展開要把這部經釘到視窗頂端（同卷列的 `_handleJuanTap`：
+              // 先同步跳、再改狀態，避免 post-frame 先畫一幀跳下去的其他內容）。
+              // 舊版「展開不搶捲動」→ 點畫面上的經名時若它不在頂部，展開後
+              // 仍停在中間，看起來就是「点 header 没有置顶 / 定位不准」。
+              // 收起釘回群組頂；展開釘到新卷清單（含第一條卷標頭），目標取
+              // 目前的群組幾何——群組上方內容不隨展開改變，所以和換卷一樣可
+              // 以同步跳，不會闪。
+              final activeJuan = newExpanded ? widget.expandedJuan : null;
+              final target = _revealTargetFor(activeJuan);
+              if (target != null) widget.scrollController.jumpTo(target);
+              _pendingRevealJuan = activeJuan;
+              _pendingReveal = newExpanded && target != null;
+              _pendingRevealAt = target ?? double.nan;
               widget.onExpansionChanged(newExpanded);
               if (newExpanded && !_childrenBuilt) {
                 setState(() => _childrenBuilt = true);
@@ -502,62 +671,163 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
           ),
         ),
         if (widget.isExpanded && _childrenBuilt)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(40, 0, 40, 8),
-              child: Card(
-                margin: EdgeInsets.zero,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: _buildChildren(),
+          for (final juan in juans) ...[
+            // 卷序維持數字序（1、2、…）：只有展開中的那一卷釘選在經級標頭
+            // 下方，其餘卷列是普通 sliver（多個 pinned header 會全部疊在視窗
+            // 頂端）。選中卷上方的摺疊卷列靠「捲動到它」推到不透明的經級標頭
+            // 後面藏起來——目標見 `_revealTargetFor`，並由 `_scheduleReveal`
+            // 在該卷摘要非同步落地後再滑一次（解「選靠後的卷時，前面的卷還
+            // 露在選中卷上方」：點擊當下卷9 下方只有一條載入中佔位，捲動目標
+            // 超過 maxScrollExtent 會被 clamp 回來）。
+            if (juan.key == activeJuan)
+              SliverPersistentHeader(
+                pinned: true,
+                delegate: _JuanHeaderDelegate(
+                  label: juan.label,
+                  hitCount: juan.hitCount,
+                  isActive: true,
+                  scale: _textScale,
+                  onTap: () => _handleJuanTap(juan.key),
+                ),
+              )
+            else
+              SliverToBoxAdapter(
+                child: _JuanHeaderRow(
+                  label: juan.label,
+                  hitCount: juan.hitCount,
+                  isActive: false,
+                  scale: _textScale,
+                  onTap: () => _handleJuanTap(juan.key),
                 ),
               ),
-            ),
-          ),
+            if (juan.key == activeJuan) ..._buildJuanContent(juan),
+          ],
       ],
     );
   }
 
-  List<Widget> _buildChildren() {
-    final groups = <String, List<ScripturePassage>>{};
-    final order = <String>[];
+  /// 卷清單：已展開卷（有摘要）與待展開卷（只有卷號）合併，按卷號排序。
+  List<_JuanSection> _juanSections() {
+    final byJuan = <String, List<ScripturePassage>>{};
     for (final passage in widget.result.passages) {
-      final juan = passage.juan ?? '';
-      if (!groups.containsKey(juan)) {
-        groups[juan] = <ScripturePassage>[];
-        order.add(juan);
-      }
-      groups[juan]!.add(passage);
+      byJuan.putIfAbsent(passage.juan ?? '', () => []).add(passage);
     }
-    if (order.isEmpty) {
-      // 離線第一段掃描只有卷號，點開才用 HTML 展開摘要。
-      final pending = widget.result.hitCount > 0
-          ? widget.result.hitCount
-          : widget.result.pendingHits.length;
+    final pendingByJuan = <String, int>{};
+    for (final hit in widget.result.pendingHits) {
+      pendingByJuan[hit.juan] = (pendingByJuan[hit.juan] ?? 0) + hit.count;
+    }
+    final keys = {...byJuan.keys, ...pendingByJuan.keys}.toList()
+      ..sort(_compareJuanKeys);
+    return [
+      for (final key in keys)
+        _JuanSection(
+          key: key,
+          label: _juanLabel(key),
+          passages: byJuan[key] ?? const [],
+          pendingCount: pendingByJuan[key] ?? 0,
+        ),
+    ];
+  }
+
+  static int _compareJuanKeys(String left, String right) {
+    final a = int.tryParse(left);
+    final b = int.tryParse(right);
+    if (a != null && b != null) return a.compareTo(b);
+    if (a != null) return -1;
+    if (b != null) return 1;
+    return left.compareTo(right);
+  }
+
+  static String _juanLabel(String key) {
+    if (key.isEmpty) return '本卷';
+    return int.tryParse(key) != null ? '卷$key' : key;
+  }
+
+  /// 展開中那一卷的內容：摘要命中列＋「顯示更多命中」分頁。
+  ///
+  /// 縮進階梯：經級標頭 40 → 卷級標頭 48 → 卷內容卡 56，讓卷層比經層
+  /// 再往內一層（右側維持 40，不壓縮文字寬度）。
+  List<Widget> _buildJuanContent(_JuanSection juan) {
+    if (juan.passages.isEmpty) {
+      // 離線第一階段只有卷號，這一卷的摘要還在做 HTML 比對。
       return [
-        if (pending > 0)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(56, 6, 40, 10),
             child: Text(
-              '找到 $pending 處命中，正在載入經文摘要…',
+              '找到 ${juan.pendingCount} 處命中，正在載入經文摘要…',
               style: Theme.of(
                 context,
               ).textTheme.bodyMedium?.copyWith(color: const Color(0xFF687671)),
             ),
           ),
+        ),
       ];
     }
+    final shown = juan.passages.take(_visiblePassages).toList();
+    final remaining = juan.passages.length - shown.length;
     return [
-      for (final juan in order)
-        JuanResultGroup(
-          juan: juan,
-          passages: groups[juan]!,
-          allPassages: widget.result.passages,
-          query: widget.query,
-          onPassageTap: widget.onPassageTap,
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(56, 0, 40, 8),
+          child: Card(
+            margin: EdgeInsets.zero,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var i = 0; i < shown.length; i++) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: PassageResultTile(
+                      passage: shown[i],
+                      query: widget.query,
+                      onTap: () =>
+                          widget.onPassageTap(shown[i], widget.result.passages),
+                    ),
+                  ),
+                  if (i != shown.length - 1 || remaining > 0)
+                    const Divider(height: 1, indent: 16, endIndent: 16),
+                ],
+                if (remaining > 0)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 4,
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        onPressed: () => setState(
+                          () => _visiblePassages += resultSectionPageSize,
+                        ),
+                        child: Text('顯示更多命中（剩餘 $remaining 筆）'),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ),
+      ),
     ];
   }
+}
+
+/// 一部經在卷級 UI 裡的一節：卷號、摘要與尚未展開的命中數。
+class _JuanSection {
+  const _JuanSection({
+    required this.key,
+    required this.label,
+    required this.passages,
+    required this.pendingCount,
+  });
+
+  final String key;
+  final String label;
+  final List<ScripturePassage> passages;
+  final int pendingCount;
+
+  int get hitCount => passages.length + pendingCount;
 }
 
 class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
@@ -566,22 +836,26 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.title,
     required this.description,
     required this.isExpanded,
+    required this.scale,
     required this.onToggle,
-    required this.minExtent,
-    required this.maxExtent,
   });
 
   final GlobalKey headerKey;
   final String title;
   final String description;
   final bool isExpanded;
+
+  /// 系統字級（≥1）：標頭高度必須跟著放大，否則大字級下 Column 溢出、
+  /// 釘選表頭蓋住下方內容（見 `_WorkStickyHeaderState._textScale`）。
+  final double scale;
+
   final VoidCallback onToggle;
 
   @override
-  final double minExtent;
+  double get minExtent => 60 * scale;
 
   @override
-  final double maxExtent;
+  double get maxExtent => (description.isEmpty ? 60 : 80) * scale;
 
   @override
   Widget build(
@@ -623,14 +897,21 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
                       children: [
                         Text(
                           title,
-                          style: _headerTitleStyle,
+                          style: const TextStyle(
+                            color: Color(0xFF176B67),
+                            fontWeight: FontWeight.w700,
+                            fontSize: 16,
+                          ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                         if (description.isNotEmpty)
                           Text(
                             description,
-                            style: _headerDescriptionStyle,
+                            style: const TextStyle(
+                              color: Color(0xFF687671),
+                              fontSize: 12,
+                            ),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -651,79 +932,132 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
     return title != oldDelegate.title ||
         description != oldDelegate.description ||
         isExpanded != oldDelegate.isExpanded ||
-        minExtent != oldDelegate.minExtent ||
-        maxExtent != oldDelegate.maxExtent;
+        scale != oldDelegate.scale;
   }
 }
 
-class JuanResultGroup extends StatefulWidget {
-  const JuanResultGroup({
-    super.key,
-    required this.juan,
-    required this.passages,
-    required this.allPassages,
-    required this.query,
-    required this.onPassageTap,
+/// 卷級標頭：釘在經級標頭下方（實測 `SliverMainAxisGroup` 會把兩層
+/// pinned header 疊著釘，不會互相遮）。同一時刻只有一卷是展開的，
+/// 點其他卷的標頭＝收起現在這卷、展開那一卷。
+class _JuanHeaderDelegate extends SliverPersistentHeaderDelegate {
+  _JuanHeaderDelegate({
+    required this.label,
+    required this.hitCount,
+    required this.isActive,
+    required this.scale,
+    required this.onTap,
   });
 
-  final String juan;
-  final List<ScripturePassage> passages;
-  final List<ScripturePassage> allPassages;
-  final String query;
-  final void Function(ScripturePassage passage, List<ScripturePassage> passages)
-  onPassageTap;
+  final String label;
+  final int hitCount;
+  final bool isActive;
+
+  /// 系統字級（≥1）：行高隨字級放大，與 `_WorkStickyHeaderState._juanRowExtent`
+  /// 保持同一個數字，釘頂/跳轉目標才不會偏。
+  final double scale;
+
+  final VoidCallback onTap;
 
   @override
-  State<JuanResultGroup> createState() => _JuanResultGroupState();
+  double get minExtent => 40 * scale + 4;
+
+  @override
+  double get maxExtent => 40 * scale + 4;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) {
+    // pinned header 的子元件必須填滿 maxExtent，否則 debug 下會觸發
+    // SliverGeometry 斷言。
+    return SizedBox.expand(
+      child: _JuanHeaderRow(
+        label: label,
+        hitCount: hitCount,
+        isActive: isActive,
+        scale: scale,
+        onTap: onTap,
+      ),
+    );
+  }
+
+  @override
+  bool shouldRebuild(covariant _JuanHeaderDelegate oldDelegate) {
+    return label != oldDelegate.label ||
+        hitCount != oldDelegate.hitCount ||
+        isActive != oldDelegate.isActive ||
+        scale != oldDelegate.scale;
+  }
 }
 
-class _JuanResultGroupState extends State<JuanResultGroup> {
-  /// 一部作品可能在同一卷命中數百處,一次全部建立 Paragraph 會卡住捲動,
-  /// 因此命中列也走分頁增長。
-  int _visiblePassages = resultSectionPageSize;
+/// 卷級標頭的一列：展開中卷釘選時用 `SliverPersistentHeader` 包它，
+/// 未展開的卷列放普通 `SliverToBoxAdapter`，兩者外觀相同。
+class _JuanHeaderRow extends StatelessWidget {
+  const _JuanHeaderRow({
+    required this.label,
+    required this.hitCount,
+    required this.isActive,
+    required this.scale,
+    required this.onTap,
+  });
+
+  final String label;
+  final int hitCount;
+  final bool isActive;
+  final double scale;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final passages = widget.passages;
-    final shown = passages.take(_visiblePassages).toList();
-    final remaining = passages.length - shown.length;
-    return ExpansionTile(
-      initiallyExpanded: true,
-      tilePadding: const EdgeInsets.symmetric(horizontal: 16),
-      title: Text(
-        widget.juan.isEmpty ? '本卷' : widget.juan,
-        style: const TextStyle(
-          color: Color(0xFF3A4B46),
-          fontWeight: FontWeight.w600,
-          fontSize: 14,
-        ),
-      ),
-      children: [
-        for (var i = 0; i < shown.length; i++) ...[
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: PassageResultTile(
-              passage: shown[i],
-              query: widget.query,
-              onTap: () => widget.onPassageTap(shown[i], widget.allPassages),
-            ),
-          ),
-          if (i != shown.length - 1 || remaining > 0)
-            const Divider(height: 1, indent: 16, endIndent: 16),
-        ],
-        if (remaining > 0)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton(
-                onPressed: () =>
-                    setState(() => _visiblePassages += resultSectionPageSize),
-                child: Text('顯示更多命中（剩餘 $remaining 筆）'),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(48, 0, 40, 4),
+      child: Material(
+        color: Theme.of(context).cardColor,
+        borderRadius: BorderRadius.circular(10),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: SizedBox(
+            height: 40 * scale,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  Icon(
+                    isActive
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 20,
+                    color: const Color(0xFF3A4B46),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: const TextStyle(
+                        color: Color(0xFF3A4B46),
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  Text(
+                    '$hitCount 處',
+                    style: const TextStyle(
+                      color: Color(0xFF687671),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
-      ],
+        ),
+      ),
     );
   }
 }

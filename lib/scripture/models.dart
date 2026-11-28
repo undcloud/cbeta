@@ -170,10 +170,17 @@ class ScripturePassage {
 /// 正文索引是無標點的座標系，可讀摘要要等第二階段用 HTML 重新比對才有，
 /// 所以全藏掃描只交出 (作品, 卷, 行號)，點開某部經時再展開。
 class OfflineHit {
-  const OfflineHit({required this.juan, required this.linehead});
+  const OfflineHit({
+    required this.juan,
+    required this.linehead,
+    this.count = 1,
+  });
 
   final String juan;
   final String linehead;
+
+  /// 這一卷的出現次數；卡片在摘要展開前用它顯示「找到 N 處」。
+  final int count;
 }
 
 class ScriptureSearchResult {

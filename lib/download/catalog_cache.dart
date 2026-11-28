@@ -225,6 +225,10 @@ class CatalogCache extends ChangeNotifier {
   Map<String, CreatorEntry>? _creators;
   List<DynastyEntry>? _dynasties;
   Map<String, String> _workDepartments = {};
+
+  /// work → 在 CBETA 藏／部／經 目錄裡的名次（`category.json` 葉子遍历序）。
+  /// 離線正文結果靠它和線上 API 的順序對齊；未收錄的作品不在表內。
+  Map<String, int> _workOrder = {};
   bool _loaded = false;
   Future<void>? _loading;
 
@@ -295,6 +299,17 @@ class CatalogCache extends ChangeNotifier {
       }
     }
 
+    // CBETA 藏→部→經 的 canonical 顺序：整棵 `category.json` 目錄樹的葉子
+    // 遍历顺序（T 开头 → X → 其他藏）。离線正文結果用它排序，才會和線上
+    // API（服務端已按此順序返回）一致；見 `OfflineScanSession.workOrder`。
+    _workOrder = {};
+    if (cbeta != null) {
+      var rank = 0;
+      for (final work in cbeta.collectWorkIds()) {
+        _workOrder.putIfAbsent(work, () => rank++);
+      }
+    }
+
     _allWorks = {
       for (final meta in metas.values)
         meta.work: AllWorksEntry(
@@ -316,6 +331,13 @@ class CatalogCache extends ChangeNotifier {
   AllWorksEntry? lookupWork(String workId) => _allWorks?[workId];
 
   List<AllWorksEntry> get allWorks => _allWorks?.values.toList() ?? const [];
+
+  /// work → CBETA 藏／部／經 目錄名次（越小越靠前，T 系列在 X 与藏外之前）。
+  ///
+  /// 供應給離線正文搜尋排序：離線是並行分段掃描，命中序不等於作品序，必須
+  /// 自己排；用這張表和線上 `/stable/search/all_in_one` 的返回順序對齊。
+  /// 未載入經目時回空表（呼叫端退回字串序）。
+  Map<String, int> get workOrder => _workOrder;
 
   /// 以本地內建的完整經目搜尋作品編號、經名與作譯者。
   List<Map<String, dynamic>> searchWorks(String rawQuery, {int limit = 200}) {
@@ -690,6 +712,7 @@ class CatalogCache extends ChangeNotifier {
     List<DynastyEntry>? dynasties,
     Map<String, String>? workDepartments,
     Map<String, String>? workFiles,
+    Map<String, int>? workOrder,
   }) {
     if (cbetaTree != null) _cbetaTree = cbetaTree;
     if (origTree != null) _origTree = origTree;
@@ -698,6 +721,7 @@ class CatalogCache extends ChangeNotifier {
     if (dynasties != null) _dynasties = dynasties;
     if (workDepartments != null) _workDepartments = workDepartments;
     if (workFiles != null) _workFiles = workFiles;
+    if (workOrder != null) _workOrder = workOrder;
     _loaded = true;
   }
 
@@ -714,6 +738,7 @@ class CatalogCache extends ChangeNotifier {
     _creators = null;
     _dynasties = null;
     _workDepartments = {};
+    _workOrder = {};
     _loaded = false;
     _loading = null;
   }

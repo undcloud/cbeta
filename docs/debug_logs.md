@@ -4,6 +4,9 @@
 **release 版完全不寫日誌**（`AppLog.initialize` 直接 return，Android 原生
 crash logger 也只在 `FLAG_DEBUGGABLE` 安裝包掛載）。
 
+已做過的記憶體實驗與量到的效果（含已否定的方案）記在
+[memory_experiments.md](memory_experiments.md)，動新實驗前先看那張表。
+
 ## 一、日誌檔案
 
 私有目錄：`files/logs/`（一般安裝為
@@ -182,6 +185,8 @@ tick）才倒成一輪 `event=call` 列，匯入結束時再倒一次；`event=t
 | `n3` | `scan.isolateRun` | 同上 | worker isolate 一回呼叫 |
 | `n4` | `scan.build` | 同上 | 建索引池（並行最多 4 路） |
 | `n5` | `scan.expand` | 同上 | 命中展開摘要 |
+| `n6` | `scan.postings` | 同上 | 維護／升級時預建段倒排 `.cpi` |
+| `n7` | `scan.trim` | 同上 | 索引更新共用池時，掃描收尾清 worker 快取（不拆池） |
 | `p1` | `scripture.parse` | `lib/scripture/parser.dart` | 整卷 HTML → `ScriptureLine`（同步入口 `tracedSync`） |
 | `r1` | `reader.loadJuan` | `lib/reader/reader_page.dart` | 閱讀器取卷 |
 | `h1` | `home.search` | `lib/home/home_page.dart` | 首頁搜尋調度 |
@@ -208,14 +213,14 @@ tick）才倒成一輪 `event=call` 列，匯入結束時再倒一次；`event=t
 | `reader.search` | 卷內搜尋 |
 | `bookmark.toggle` / `bookmark.list` / `bookmark.open` | 書籤新增/取消、列表、開啟 |
 | `dict.lookup` / `copy` / `copy.cite` / `share` | 查詞典、複製、複製引文、分享 |
-| `offline.toggle` / `offline.expand` | 離線模式切換、展開離線命中 |
+| `offline.toggle` / `offline.expand` / `offline.expand.done` | 離線模式切換、展開離線命中、展開完成（`note` 記 `passages` 數；點開一部經展開該部全部待展開命中） |
 | `dl.start` / `dl.cancel` / `dl.resume` / `dl.clear` / `dl.remove` | 經文下載佇列操作 |
 | `update.prompt` / `update.download` | App 更新提示／下載 |
 | `update.catalog` / `update.pause` / `update.resume` / `update.delete` / `update.clear_orphaned` | 經目更新操作 |
 | `mirror.start` / `mirror.local` / `mirror.resume` / `mirror.cancel` | 鏡像網路匯入、本機 ZIP、續跑、取消 |
 | `zip.pick` | 選擇本機 ZIP |
 | `index.clear` / `index.rebuild` | 清除／重建搜尋索引（debug） |
-| `log.view` / `log.share` / `log.save` | 查看／分享／存到 Download |
+| `log.view` / `log.share` / `log.save` / `log.clear` | 查看／分享／存到 Download／刪除日誌（debug） |
 | `clear.list` / `clear.recent` | 清除首頁記錄／最近閱讀 |
 | `feedback` | 意見回饋 |
 | `ai.search` | AI 語意搜尋 |
@@ -323,22 +328,25 @@ debug 版在本機 ZIP 匯入的兩個階段邊界各打一次：解壓開始前
 一段。網路經文下載（CBETA API）則在 `DownloadManager.startDownload()` 開始前
 （`pre-download`）與索引 flush 後（`post-download`）各打一次。顯示設定連續變更
 停止 3 秒後也會打一次 `post-settings`（每 session 最多 3 次，`purge=false`，
-避免測量本身把 RSS 修掉），用來分離排版快取與 Dart 堆。離線全文搜尋在掃描
-結束時打 `post-scan`（每 session 的前 3 輪與之後每 5 輪各一次；`purge=false`、
-`gcAll=true`，每個 worker 都先 GC），因為 worker 池在掃描結束 3 秒後就釋放，
-之後那四個 isolate 的堆再也量不到。結果頁被其他路由完全蓋住、正要拆 worker 池
-時再打一對 `pre-overlay-release`（拆池前、`gcAll=true`）與
-`post-overlay-release`（拆池 2 秒後、`purge=true`），用來分辨「離開結果頁時
-掉下去的那 1GB」是 worker 堆還是 scudo。App 從**內部**連自己的 VM service
-（`Service.getInfo().serverUri`），對每個 isolate 呼叫 `getAllocationProfile`，
-（至少）第一刀帶 `gc=true`（先做一次完整 GC 再取樣）。目的是回答「RSS 地板
-是活物件還是碎片」——Dart 的 old-gen 標記清除後**不還頁給系統**，被收掉的
-垃圾仍算在 RSS 裡，光看 RSS 分不出來。
+避免測量本身把 RSS 修掉），用來分離排版快取與 Dart 堆。離線全文搜尋**不再**
+每輪打 `post-scan`／`post-release`／`pre-overlay-release` 探針：`getAllocationProfile`
+本身會在全量 GC 時把 worker 的臨時物件推到高水位，二十連搜實測反而讓 scudo
+secondary 一路長大。現在掃完只在 `memory.log` 留兩行便宜樣本：`op=scan.done`
+（`/proc/self/status`，不掃 smaps）與 `op=iso`（各 isolate 一次 `getMemoryUsage`），
+同時釋放 worker 池並呼叫 `trimNativeMemory()`；逐輪的 I/O 與快取成本直接看
+`SEARCH_DIAG offline workers`。
+需要 worker 視角的堆時，啟動預建倒排那一次仍有 `pre-postings`／`post-postings`
+兩刀（`gcAll=true`），那是每行程只跑一次的現場。`debugHeapProfile` 仍可用於
+匯入（`pre-import`／`post-extract`／`post-index`／`pre-download`／`post-download`）。
+App 從**內部**連自己的 VM service（`Service.getInfo().serverUri`），對每個
+isolate 呼叫 `getAllocationProfile`，（至少）第一刀帶 `gc=true`（先做一次
+完整 GC 再取樣）。目的是回答「RSS 地板是活物件還是碎片」——Dart 的 old-gen
+標記清除後**不還頁給系統**，被收掉的垃圾仍算在 RSS 裡，光看 RSS 分不出來。
 
 - `note` 格式（每 isolate 一列）：
   `iso=<isolate 名> heap=<heapUsage>/<heapCapacity>MB
   ext=<externalUsage>MB top=<類別>=<MB>|<類別>=<MB>…`。
-  **每個 isolate 都帶 `gc=true` 的只有 `post-scan`**（`gcAll: true`）：四個
+  **每個 isolate 都帶 `gc=true` 的只有 `post-postings`**（`gcAll: true`）：四個
   worker 的垃圾不清掉就分不出活物件與高水位，代價是每個 isolate 各做一次完整
   GC；其餘探針只對第一個 isolate 帶 `gc=true`。VM service 的
   `getAllocationProfile` 不接受 `gc=false`（會回 `Invalid params`），逐個傳
@@ -393,28 +401,58 @@ debug 版在本機 ZIP 匯入的兩個階段邊界各打一次：解壓開始前
   `heap=usage/capacity`（見上節）；RSS 本身分不出這兩種。
 - 分步匯入後先比 `post-extract` 與 `post-index`：RSS 在 `post-extract`
   就到位、`post-index` 幾乎不變 → 成長在解壓／寫檔階段；反之才往索引池找。
-- `post-scan` 的 worker 列用來回答「離線掃描峰值是不是 worker 撐的」：四個
-  `cbeta-offline-scan` 的 `heap=usage/cap` 都遠低於 `cap` → 高水位（churn），
-  把池提早收掉最有效；`usage` 貼近 `cap`、`top=` 是 `_Uint8List`／`String`
-  → 解析結果或 `.sidx` 快取真的活著，對照下一節的 `read`／`rb`／`meta`／`vol`。
-- `pre-overlay-release` 與 `post-overlay-release` 是同一現場的前後對照：前者
-  `isos=5`、有四個 worker 的 `heap=used/cap` 與 `native` 拆解，後者拆完池只剩
-  `main`。兩者的 `vmRss` 差＝worker 池＋可回收頁；若差額大而 `purge` 只掉一點，
-  代表這些頁只有 isolate 死亡時才還給系統，提早拆池就能拿回來。
-- `post-release` 是掃描結束 4 秒後（3 秒拆池＋1 秒 purge）的補採樣，前 3 輪與
-  之後每 5 輪各一次：`post-scan` 拍的是池還活著的現場，兩者相減就是四個
-  worker 與其快取的實際成本；池其實早於開閱讀器就拆掉時，這個探針仍會留下資料。
-- `op=pool.teardown`／`op=pool.released` 各附一行 `vmRss`／`anon`／`swap`／
-  `data`：前者在新查詢把舊池殺掉前拍，後者在拆池 1 秒後、`purge` 之前拍。
-  兩者與 `post-scan` 三點連起來，就能分辨「池活著的高水位」與「主 isolate
-  這趟查詢自己留下的原生記憶」。`op=pool.reclaimed` 是拆池 15 秒後的便宜樣本：
-  isolate 被 kill 後 VM／allocator 不會立刻還頁，2026-11-24 那輪實測拆池
-  1 秒時 scudo primary 仍有 1541MB，約 15～20 秒後才落到 400MB 級。
-  這三行只讀 `/proc/self/status`（幾 KB），不用完整 smaps——smaps 解析本身
-  就有配置，放在每輪都跑的節點上會污染要量的原生水位。
-- 二十連搜實測：`post-scan` 的 scudo primary 從 243MB 爬到 1515MB，但
-  `pool.released`（+1s）幾乎不變，`post-settings`（池已死約 80 秒）只剩
-  408MB。多數頁要等 isolate 解體完成才還，`purge` 在 +1s 收不到。
+- 離線搜尋池只在**一輪查詢內**存活：掃描 finished 後 2 秒（展開還在跑則順延，
+  等展開的 `finally` 再排一次）整池釋放，下一輪搜尋或展開由
+  `sharedOfflineScanPool()` 按需重建（冷啟四個 worker 實測 ~10ms；只展開一卷
+  時 `runExpand` 只起一個 worker）。**連續換字（間隔 < 掃描+2s）時，上一輪的
+  收尾計時會被 `_stopOfflineScan()` 提前兌現：立刻釋放＋補一組
+  `scan.done`/`gc`/`iso`/`purge`**（展開在跑則仍交給計時器）。15:52 日誌第一
+  段（一～九連搜）沒有這個接線，收尾計時每輪都被 cancel，池跨七輪常駐、
+  一次 `scan.done` 都看不到，收尾水位 650→933MB；第二段（十連搜起使用者
+  放慢節奏）每輪都有收尾，水位才回到 ~900MB。2026-11-26 13:03 的 20 連搜
+  （每輪展開一卷、池全程不拆）收尾水位 `679→1793MB`（≈+58MB/輪），與拆池
+  版本一樣；同一份內存在閱讀器蓋住結果頁、池被釋放後 10 秒內從 2.0GB 掉到
+  0.86GB → 增量綁在活著的 worker 上，留池換不到斜率。
+  「連續搜尋的 RSS 是否持平」直接看 `op=scan.done` 與 `tick` 的 `rss_mb`。
+  正常每輪都會看到一次 `offline pool spawn`（搜尋四行；只點開經卷時一行）
+  與一組收尾四行；若連續搜尋時成排缺 `scan.done`，代表接線又斷了。
+  歷史見 `docs/memory_experiments.md` 實驗 8/9/12（留池）、13（按卷）、14
+  （收尾釋放）、15（换字立即釋放＋展開快取 4→1）。
+- `op=scan.done` 是掃完（含展開）2 秒後的便宜樣本（只讀 `/proc/self/status`）。
+  同一輪收尾會先**釋放整池**（索引更新正在共用池時不能拆，改走
+  `OfflineScanPool.trimCaches()`：只關段正文句柄、丟掃描緩衝），再打
+  `op=scan.done`，請 VM 做一次完整 GC（`AppLog.forceFullGc`，
+  `memory.log` 多一列 `op=gc gc=<前>-><後>MB`），**GC 之後**才打 `op=iso`
+  （各 isolate 的 `getMemoryUsage` 摘要，
+  `main=<used>/<cap>MB w=<n> <used>/<cap>MB ext=…`），最後
+  `trimNativeMemory()`（`op=purge`）。`op=iso` 排在 GC 後才量得到常駐集；
+  池已釋放的一輪 `iso` 只有主 isolate（`w=1`），worker 的殘留要看
+  `purge` 的 `前->後`。GC 前量到的 `used` 含未回收垃圾（20:32 的
+  `w=4 640–830MB` 就是這種，同輪 `op=gc` 只掉 10–20MB，兩者對不上）。
+  - `op=iso` 的 `w=` 很大（post-GC）→ RSS 是 worker 的活物件；`w=` 很小而
+    `main=` 也正常（160–210MB）→ 剩下的都在原生配置器／VM 保留區，不必再往
+    Dart 物件找。
+  - `gc` 掉很多 → 那些頁是「已死但還沒回收」的 old-gen 垃圾（換字把結果換掉
+    後留下的）；`gc` 幾乎不掉、`purge` 也不掉 → 才是有真活物件或 scudo
+    還握著，先看 `SEARCH_DIAG offline workers` 的 `meta`／`tb`／`rd`。
+  - 完整 GC 不便宜，五秒內只做一次；被略過的那輪 `op=iso` 標成
+    `scan.done.nogc`，別把它當常駐集。實驗 11 曾讓「展開過的查詢」在節流內
+    也補做一次 GC（`op=gc` 標 `scan.done.expand`），2026-11-26 的 APK 復測
+    顯示斜率不變（每次展開仍 +56MB），已撤掉：現在只有 `scan.done` 與
+    `scan.done.nogc` 兩種標籤。
+  - release 沒有 VM service，`forceFullGc` 與 `op=iso` 直接跳過，只剩 purge。
+- 結果頁被閱讀器完全蓋住時會立刻**釋放**整個池（不必等 2 秒），回到結果頁
+  再重新 spawn；離開頁面（`dispose`）同理。`clearSearch()` 與換字都不拆池
+  （那一輪可能還有掃描塊在 worker 上跑），池由整輪結束後的
+  `_schedulePostScanCleanup` 釋放。13:03 的日誌顯示：閱讀器蓋住後 RSS 在
+  10 秒內從 2.0GB 掉到 0.86GB，這是「增量綁在活著的 worker 上」最直接的
+  一筆證據，見 `docs/memory_experiments.md` 實驗 14。
+- 早期每輪 `post-scan`／`post-release`／`pre-overlay-release` 的 `g1` 探針
+  已移除：二十連搜實測它們本身（全量 GC＋逐 isolate 取樣）就把 scudo
+  secondary 從 12MB 推到 654MB，量測污染大於資訊量。現在的 `op=gc` 只做
+  一次 GC、不取逐 isolate 的 allocation profile（回傳值直接丟棄），不會
+  再生成那批 class 表。需要 worker 視角的堆時仍看啟動預建的
+  `pre-postings`／`post-postings`。
 - `after.hit.open`（閱讀器跳搜尋命中）與 `op=juan.select`／`juan.change` 的
   note 附 `img=live/cached pending=N imgMB=`（ImageCache 活躍張數／快取張數／
   待載入數／快取位元組）。`after.reader.juan` 另附 `imgs=N`（該卷解析出的
@@ -443,57 +481,90 @@ debug 版在本機 ZIP 匯入的兩個階段邊界各打一次：解壓開始前
 離線全文搜尋的四個 worker（isolate 名 `cbeta-offline-scan`）在 debug 掃描
 期間多印三類 `debugPrint`（只進 debug console，不寫 `memory.log`）：
 
-- `SEARCH_DIAG offline chunk … read=RMB`：這一 chunk 所有 worker 從 `.sidx`
-  段檔實際讀出的位元組總和（合併區塊讀＋逐卷讀）。用來分辨掃描峰值是 I/O
-  撐出來的，還是解析結果撐出來的。
-- `SEARCH_DIAG offline workers rr= rb=MB br= bb=MB meta=MB scratch=MB rd=N | …`：
+- `SEARCH_DIAG offline chunk … read=RMB`：這一 chunk 所有 worker 從段檔實際
+  讀出的位元組總和（合併區塊讀＋逐卷讀＋命中卷的標題欄）。用來分辨掃描峰值
+  是 I/O 撐出來的，還是解析結果撐出來的。
+- `SEARCH_DIAG offline workers rr= rb=MB br= bb=MB pg= pv= pb=MB pbuild= tr= tb=MB meta=MB scratch=MB rd=N | …`：
   每個 worker 一組、以 ` | ` 串接。`rr`／`rb` 是合併區塊讀的次數／位元組，
-  `br`／`bb` 是逐卷讀的次數／位元組，`meta` 是該 worker 的 `.sidx` 段清單
-  快取佔用，`scratch` 是共用的掃描區塊緩衝（上限 32MB），`rd` 是 reader
-  快取條目數。判讀：
-  - `rb` 大 → 命中的卷散落在不同段，區塊合併吃不到，往段配置或查詢字集找；
-  - `bb` 大 → 逐卷路徑在跑，檢查段檔是否缺塊或版本戳記不符；
+  `br`／`bb` 是逐卷讀的次數／位元組，`pg`／`pv` 是用段級倒排 `.cpi` 回答的
+  段數／卷數，`pb` 是讀 `.cpi` 的位元組數，`pbuild` 是本輪現場建置倒排的
+  段數，`tr`／`tb` 是命中卷補標題的讀取次數／位元組，`meta` 是該 worker 的
+  `.sidx` 段清單快取佔用，`scratch` 是共用的掃描區塊緩衝（上限 32MB），
+  `rd` 是 reader 快取條目數。判讀：
+  - 單字或詞組查詢第二次以後（`pbuild=0`）應該看到 `rb`／`bb`／`tr`／`tb`
+    幾乎為 0、`pb` 只有幾百 KB～幾 MB，`pv` 等於命中卷數；若 `pg>0` 但
+    `rb`／`bb` 仍大，代表倒排只覆蓋了一部分卷（新下載或內容更新），逐卷退回
+    是預期行為；
+  - `.cpi` v3 把每字拆成「摘要 + 位置」兩段：單字查詢只讀摘要（每卷 3 個
+    varint），所以常用字的 `pb` 不再隨位置數暴增；詞組查詢才讀整段位置。
+    檔案結構壞掉時 `collect` 回 null，該段本輪直接走 `rb`／`bb` 的逐卷掃描，
+    不會把「讀不到」誤判成「沒命中」；
+  - 第一次查询会看到 `pbuild` 大于 0、`br`／`bb` 接近整段大小：那是在
+    用 `readVolumeForPostings` 读正文建 `.cpi`（计入逐卷读），一次性成本；
+    同一段之后不该再出现 `pbuild`。建置改成逐卷串流（`SidxPostingsBuilder`），
+    峰值只剩压缩后的摘要＋位置与最终档案，不再是整段位置阵列的 4 倍；
+  - 启动预建（`n6`）现在固定 2 个 worker，前后各打一次 `g1`：
+    `pre-postings`／`post-postings`。若 `post-postings` 的 worker `heap`
+    仍高，先看是不是 `pb`／`meta` 没释放，而不是 worker 数量；
+  - `rb` 大且 `pg=0` → 走兜底路径（网页版／测试／抢不到段锁／`.cpi` 版本不符）；
+  - `bb` 大 → 逐卷路径在跑，检查段档是否缺块或版本戳记不符；
+  - 倒排命中的卷只補標題（`titleFacts`）：讀標頭與標題欄兩次小讀，不碰行
+    定位表／行首池，並按「卷＋戳記」在 worker 內快取 8192 條；結果卡不顯示
+    行首，所以省掉的正是舊 `prefixFacts` 每卷幾十 KB 的隱形 I/O。這類讀取
+    計入 `tr`／`tb`（也計入 `read=`）。同一字連搜兩次時第二輪 `tr=0` 就是
+    標題快取命中的證據；
   - `meta` 貼近預算（16MB）→ 段清單吃滿，是設計值，不是洩漏；`scratch`
     正常應該停在單一區塊大小（幾 MB），若貼近 32MB 表示有大段被整塊讀入；
-  - `read` 很小而 `g1 post-scan` 的 worker `heap` 仍大 → 記憶體在解析結果／
-    段清單，不在檔案位元組。
-- `SEARCH_DIAG offline pool spawn n=N ms=X totalMs=Y`：每個 worker 冷啟動
-  一行。每換一次字就拆池、下一趟重拉，`ms` 是單次 spawn（含 handshake）
-  的耗時，`totalMs` 是整程累計。I/O 只有十幾 MB 而 spawn 動輒數百毫秒時，
-  「每查詢重建池」本身就是該量的固定成本。
+  - `read` 很小而 `tick` 的 RSS 仍逐輪上升 → 記憶體在解析結果／段清單／
+    標題快取，不在檔案位元組。
+- `SEARCH_DIAG offline pool spawn n=N ms=X totalMs=Y`：worker 冷啟動一行。
+  池只在**一輪查詢內**存活（收尾釋放，見下），正常每輪搜尋都會再看到四行
+  （`n` 從 1 起）；只點開經卷時 `runExpand` 只起需要的一個 worker，只有一行。
+  `ms` 是單次 spawn（含 handshake）的耗時，`totalMs` 是整程累計（20:32+13:03
+  實測每次 0–36ms，四行合計 9ms 級）。
 - 區塊讀現在直接讀進每個 worker 共用的一塊緩衝，解碼掃完就覆蓋，只把命中數／
   行首／標題帶回掃描循環。舊版把每卷 `sublistView` 放進 24MB 卷快取，視圖釘住
   整個區塊，一輪全藏約 800MB 的區塊配置全進 scudo high-water；現在常駐的只有
-  幾 MB 的 `scratch`。若 `post-scan` 的 worker `heap` 仍高，先看 `meta` 與
-  `read`，而不是期待 `scratch` 變大。
+  幾 MB 的 `scratch`。若 `scan.done` 的 RSS 仍高，先看 `meta` 與 `read`，
+  而不是期待 `scratch` 變大。
 
-掃描池的生命週期：`finished` 後 3 秒（且沒有展開在跑）主動
-`_releaseOfflineScanPool()`，再過 1 秒 `AppLog.trimNativeMemory()`（`op=purge`，
-release 也生效），把 worker 的 Dart old-gen 與 scudo 空白頁還給系統。若 3 秒
-到點時還有展開在跑，計時器會自己再等一輪，而不是就此放棄；最後一次展開結束
-時也會重新排程。這點很關鍵：使用者常常一看到結果就點開卡片，展開拖過 3 秒
-的話，舊行為會讓池一路活到下一次搜尋或離開頁面——二十連搜實測閒置 RSS 因此
-停在約 2.1GB，開閱讀器拆池後才掉回 750MB。展開單部命中時若池已釋放，退回
-主 isolate（`maybeSharedOfflineScanPool()`），不會為了展開再拉起四個 isolate。
-`post-scan` 探針一定在池釋放前打，否則四個 worker 的列會整批消失（`isos=1`），
-所以有探針的那一輪拆池會晚 1～2 秒（debug 限定）。
+掃描池的生命週期：`finished` 後排一個 2 秒收尾計時器
+（`_postScanCleanupDelay`），到點（展開還在跑則等展開的 `finally` 再排一次）
+**釋放整池**，再打 `op=scan.done`，debug 下補一次完整 GC，GC 後打 `op=iso`，
+最後 `AppLog.trimNativeMemory()`（`op=purge`，release 也生效）。因此展開過的
+查詢會看到兩組 `scan.done`：第一組是掃描完、第二組是展開完；只有第二組是
+展開後的常駐集。索引更新正在共用池時不能拆，改用
+`OfflineScanPool.trimCaches()`（只關段正文句柄、丟掃描緩衝）。
+換字時（`_stopOfflineScan()`）只換會話、不拆池——那一輪可能還有掃描塊在
+worker 上跑；池交給整輪結束後的收尾釋放。下一輪搜尋或點開經卷時由
+`sharedOfflineScanPool()` 按需重建（搜尋四行、只展開一卷時一行）。
+結果頁被閱讀器完全蓋住（`_onRouteTransitionChanged` 轉場完成）或離開頁面
+（`dispose()`）時也會立刻釋放池。
+13:03 的日誌是這條結論的證據：池全程不拆的那一段，20 連搜展開後水位
+`679→1793MB`；閱讀器蓋住、池被釋放後 10 秒內 `1998→862MB`。展開改成按需
+拉起 worker 後，不能再退回主 isolate——主 isolate 解析整卷的增量不會隨池
+消失（實驗 10 的 `n5 d=+58`）。
+
+**先數 `offline.expand`／`n5` 再比較水位。** 同日 A/B（同一個 APK，各 20 連搜）：
+沒有 `offline.expand`／`n5` 的一輪，收尾後 RSS 在 969–1035MB 間來回、20 次後
+持平（HWM 1241）；每次點展開的一輪，20 行 `offline.expand`、`n5` 20 次共 3.0s
+（平均 150ms，max 527ms），收尾後從 608 爬到 1776MB（約 +55–60MB/次），
+`anon` 同幅上升而 `file` 全程 173–179MB。`n7 scan.trim` 的 d 只有 0.3–4MB，
+不能再拿它當「已清乾淨」的證據；展開結束排的第二次收尾也可能被下一次搜尋的
+`_stopOfflineScan()` 取消，所以不是每輪都有第二組 `scan.done`。
 
 **這四行 worker 的 `heap=` 不能相加。** 四個 `cbeta-offline-scan` 與主 isolate
 在同一個 isolate group，`getAllocationProfile` 回報的是同一個群組堆在不同
 時刻的數字；`sum=` 裡根本沒有獨立的「Dart heap」標籤，Dart 堆只能落在
-`[anon]` 的總量裡（二十連搜 post-scan 的 `[anon]` 只有 339MB）。所以
+`[anon]` 的總量裡（早期二十連搜 `post-scan` 的 `[anon]` 只有 339MB）。所以
 「4 × 248MB ≈ 1GB 的 worker 堆」是誤讀：真正該追的是 `sum=[anon:scudo:primary]`
 那條（同輪 1483MB），不是 worker 的 `heap=`。
 
-掃描期間的 UI 重建也收窄了：只有第一次與掃完那一次會整頁 `setState`，
-中途每 300ms 的 publish 只改欄位並 bump `_offlineResultsTick`，由正文分區的
-`ValueListenableBuilder` 單獨重建。日誌上的差別是 `SEARCH_DIAG offline publish`
-照樣每 300ms 一行，但夾在中間的 `render sections`／`building dictionary section`
-會大幅變少——如果還跟 publish 一樣密集，代表有別條路徑在整頁重建（例如
-經目／字典載入完成），要另外找。順帶一提，publish 的節流原本有個漏洞：
-定時器發完之後，緊接的下一筆進度事件會立刻再發一次，二十連搜實測同一秒
-可看到 6 行 publish（應為 3～4）；現在會補足剩餘間隔，publish 與正文分區的
-重建次數都減半。
+掃描期間的 UI 重建曾收窄到「只有正文分區重建」（`_offlineResultsTick` +
+`ValueListenableBuilder`），2026-11-26 已隨正文搜尋 UI 回退一併撤掉：現在
+每次 publish（最多每 300ms 一次）都整頁 `setState`，`SEARCH_DIAG offline
+publish` 與 `render sections`／`building dictionary section` 的行數會同步。
+分區重建的實驗紀錄見 `docs/memory_experiments.md` 實驗 7。
 
 ### CBETA API 經文下載路徑（8 小時長跑）
 

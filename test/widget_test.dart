@@ -2589,11 +2589,94 @@ void main() {
 
       expect(find.textContaining('離線模式'), findsWidgets);
       // 本地經目現在會多出幾張卡片,正文結果可能被擠到畫面外。
+      // 搜索結果默認全部折叠（只列經名）；點經名才展開並自動打開最小卷。
       await tester.ensureVisible(find.textContaining('T0001').first);
       await tester.pumpAndSettle();
       await tester.tap(find.textContaining('T0001').first);
       await tester.pumpAndSettle();
       expect(find.text('般若波羅蜜多心經', findRichText: true), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    }, () => client);
+  });
+
+  testWidgets('offline keyword results expand one juan at a time', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'search_offline_only': true});
+    await scriptureDisplaySettings.load();
+    // 同一部經兩卷都有命中：默認全部折叠；點經名展開並自動打開最小卷，
+    // 點另一卷才換過去。
+    for (final juan in ['1', '2']) {
+      await scriptureVolumeStore.write(
+        CachedScriptureVolume(
+          work: 'T0001',
+          juan: juan,
+          contentVersion: 'v$juan',
+          html:
+              '<div id="body">'
+              '<p class="juan">測試經卷第$juan</p>'
+              '<span class="lb" id="t0001n000${juan}_p0001a01"></span>'
+              '<span class="t">卷$juan的般若波羅蜜多</span>'
+              '</div>',
+        ),
+      );
+    }
+    final client = MockClient((request) async {
+      throw const SocketException('offline');
+    });
+
+    await http.runWithClient(() async {
+      await tester.pumpWidget(const CbetaSearchApp());
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).first, '般若波羅蜜');
+      await tester.tap(find.byTooltip('搜尋經文'));
+      await tester.pumpAndSettle();
+
+      // 搜索結果默認全部折叠：只有經名，卷列與摘要都要點經名才出現。
+      // 經目分區會把正文結果擠到視窗外，先捲到作品標題。
+      await tester.ensureVisible(find.textContaining('T0001').last);
+      await tester.pumpAndSettle();
+      expect(find.text('卷1'), findsNothing);
+      expect(find.text('卷2'), findsNothing);
+
+      // 點經名＝展開本部，並自動打開卷號最小的一卷（卷1）；卷2 只有標題列。
+      await tester.tap(find.textContaining('T0001').last);
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('卷1的般若波羅蜜多', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('卷2的般若波羅蜜多', findRichText: true),
+        findsNothing,
+      );
+      expect(find.text('卷1'), findsOneWidget);
+      expect(find.text('卷2'), findsOneWidget);
+
+      // 點卷2 的標題列：收起卷1、展開卷2——同一時刻最多一卷有摘要。
+      await tester.ensureVisible(find.text('卷2'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('卷2'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('卷2的般若波羅蜜多', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('卷1的般若波羅蜜多', findRichText: true),
+        findsNothing,
+      );
+
+      // 再點當前卷＝收起。
+      await tester.tap(find.text('卷2'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('卷2的般若波羅蜜多', findRichText: true),
+        findsNothing,
+      );
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
@@ -3066,13 +3149,20 @@ void main() {
       expect(find.textContaining('第二批經'), findsWidgets);
       expect(find.textContaining('第三批經'), findsNothing);
       expect(find.textContaining('顯示更多作品'), findsNothing);
-      expect(find.text('載入更多結果'), findsOneWidget);
 
-      await tester.drag(
-        find.byType(CustomScrollView).first,
-        const Offset(0, -500),
-      );
-      await tester.pumpAndSettle();
+      // 默認展開第一部經的一卷後正文更長：反覆拖動直到捲動觸發下一批
+      // （單次拖動可能到不了底）。
+      for (
+        var attempt = 0;
+        attempt < 6 && find.textContaining('第三批經').evaluate().isEmpty;
+        attempt++
+      ) {
+        await tester.drag(
+          find.byType(CustomScrollView).first,
+          const Offset(0, -600),
+        );
+        await tester.pumpAndSettle();
+      }
 
       // 捲到底就自動索取下一批並直接渲染,不需要再按按鈕。
       expect(find.textContaining('第三批經'), findsWidgets);

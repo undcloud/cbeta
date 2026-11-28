@@ -3,6 +3,7 @@ import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/foundation.dart';
 import '../scripture/models.dart';
 import '../scripture/offline_scan.dart';
+import '../download/catalog_cache.dart';
 import '../search/candidates.dart';
 import '../search/conversion.dart';
 import '../search/history.dart';
@@ -194,7 +195,11 @@ class _FullTextSearchPageState extends State<FullTextSearchPage> {
   Future<void> _loadPage(String query, int start) async {
     try {
       if (offlineMode) {
-        final session = offlineSession ??= OfflineScanSession(query);
+        final session = offlineSession ??= OfflineScanSession(
+          query,
+          // 與首頁一致：用內建經目的 CBETA 順序排作品，對齊線上結果。
+          workOrder: CatalogCache.instance.workOrder,
+        );
         await session.prepare();
         await session.scanChunk();
         if (!mounted) return;

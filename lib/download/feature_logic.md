@@ -43,6 +43,13 @@
 
 ## 注意
 
+- `CatalogCache` 除了 work/title/creators/juans metadata，還會在載入經目時
+  生成 **`workOrder`（work → CBETA 藏→部→經 名次）**：取 `category.json`
+  目錄樹的葉子遍歷序（`T0001` = 0，`A`/`C`/`D`/`GA`/`N`/`B` 等藏外與新編在後，
+  共 4899 條）。離線正文搜尋用它排作品，順序才與線上 API 一致；未收錄的
+  work 不在表內（離線側落到末尾並退回字串序）。表約 480KB 常駐主 isolate，
+  不要傳進 worker isolate（每個 worker 都複製一份不划算）。細節見
+  `lib/search/feature_logic.md`「作品的排序键」。
 - 面板销毁时经 `onDisposed` 重置单例标记，并在 `showDownloadStatusPanel`
   结束处写 `panel.close` 日志（与 `panel.open` 配对判断面板是否一直开着）；
 - 通知与角标遵循「无常驻闪爖动画」惯例，进度变化靠 `AnimatedBuilder`

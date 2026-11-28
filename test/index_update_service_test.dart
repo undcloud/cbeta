@@ -32,6 +32,7 @@ class _FakeMaintenance extends ScriptureIndexMaintenance {
   @override
   Future<int> rebuildIndexes({
     void Function(int done, int total)? onProgress,
+    void Function(int done, int total)? onPostingsProgress,
     bool Function()? shouldAbort,
     Future<void> Function()? beforeBatch,
     int? batchSize,

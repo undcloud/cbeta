@@ -486,6 +486,105 @@ class AppLog {
     );
   }
 
+  /// debug：請 VM 對整個 isolate group 做一次完整 GC。
+  ///
+  /// 掃描留下的結果是「已死但還沒回收」的 old-gen 垃圾；Dart 的標記清除
+  /// 要整頁都空才還頁，連續換字會把 RSS 一輪輪墊高，往往要等下一個高峰
+  /// 才掉回去（日誌裡是開啟閱讀器大量配置之後才掉 900MB）。掃完兩秒請
+  /// VM 收一次，垃圾頁就會在下一輪之前還給系統。
+  ///
+  /// 用 VM service 的 `_collectAllGarbage`（只收垃圾、不回 allocation
+  /// profile），比 `getAllocationProfile(gc=true)` 便宜得多；release 沒有
+  /// VM service，直接跳過。回傳 `gc=前->後MB`，掉很多就證明那是堆高水位
+  /// 而非洩漏。
+  static Future<String> forceFullGc(String label) async {
+    if (!kDebugMode) return '';
+    try {
+      final base = await _serviceBase();
+      if (base == null) return '';
+      final id = await _mainIsolateId(base);
+      if (id == null) return '';
+      final before = ProcessInfo.currentRss ~/ (1024 * 1024);
+      final result = await _serviceGet(base, '_collectAllGarbage', {
+        'isolateId': id,
+      });
+      if (result == null) return '';
+      final after = ProcessInfo.currentRss ~/ (1024 * 1024);
+      final note = 'gc=$before->${after}MB';
+      _memoryWrite(
+        _row(
+          event: 'op',
+          phase: _memoryPhase,
+          opCode: 'gc',
+          note: '$label $note',
+        ),
+      );
+      return note;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// debug：所有 isolate 的 Dart 堆摘要（`getMemoryUsage`，不帶 allocation
+  /// profile，成本低）。
+  ///
+  /// `scan.done` 的 RSS 扣掉主 isolate 的 `heap=` 之後還有幾百 MB 時，這行
+  /// 直接給出 worker 的 used/capacity：`w=4 …` 很大就是 worker 的堆，
+  /// 都很小則剩下的都在原生配置器／VM 保留區，不必再往 Dart 物件找。
+  static Future<void> sampleIsolateHeaps(String label) async {
+    if (!kDebugMode) return;
+    try {
+      final base = await _serviceBase();
+      if (base == null) return;
+      final vm = await _serviceGet(base, 'getVM');
+      final isolates = vm?['isolates'];
+      if (isolates is! List) return;
+      var mainUsed = 0;
+      var mainCap = 0;
+      var workerUsed = 0;
+      var workerCap = 0;
+      var workers = 0;
+      var external = 0;
+      for (final entry in isolates) {
+        if (entry is! Map) continue;
+        final id = entry['id'];
+        final name = entry['name'];
+        if (id is! String) continue;
+        final usage = await _serviceGet(base, 'getMemoryUsage', {
+          'isolateId': id,
+        });
+        if (usage == null) continue;
+        final used = usage['heapUsage'];
+        final cap = usage['heapCapacity'];
+        final ext = usage['externalUsage'];
+        if (ext is int) external += ext;
+        if (used is! int || cap is! int) continue;
+        if (name == 'main') {
+          mainUsed += used;
+          mainCap += cap;
+        } else if (name is String && name.startsWith('cbeta-offline-scan')) {
+          workerUsed += used;
+          workerCap += cap;
+          workers += 1;
+        }
+      }
+      String mb(int bytes) => '${bytes ~/ (1024 * 1024)}';
+      _memoryWrite(
+        _row(
+          event: 'op',
+          phase: _memoryPhase,
+          opCode: 'iso',
+          note:
+              '$label main=${mb(mainUsed)}/${mb(mainCap)}MB'
+              ' w=$workers ${mb(workerUsed)}/${mb(workerCap)}MB'
+              ' ext=${mb(external)}MB',
+        ),
+      );
+    } catch (_) {
+      // 量不到只少一行，不影響收尾。
+    }
+  }
+
   /// 要求 bionic 的 scudo 把 allocator 內「已釋放但還留著的分頁」還給系統。
   /// 回傳 `purge=前->後MB`：掉很多表示 RSS 是 malloc 高原，不是活物件；
   /// 幾乎不掉才可能是真的洩漏。非 Android／查不到符號就靜默跳過。
@@ -871,6 +970,8 @@ class AppLog {
     'scan.isolateRun': 'n3',
     'scan.build': 'n4',
     'scan.expand': 'n5',
+    'scan.postings': 'n6',
+    'scan.trim': 'n7',
     // p：經文解析
     'scripture.parse': 'p1',
     // r：閱讀器
@@ -1223,6 +1324,52 @@ class AppLog {
       } catch (_) {}
     }
     return paths;
+  }
+
+  /// debug 專用：清掉磁碟上的日誌（含輪替 `.1` 與原生崩潰記錄），
+  /// 用於釋放空間與除錯時的 context。仍在寫的兩份就地清空並把句柄
+  /// 移回檔首，後續寫入不受影響；輪替舊檔直接刪除。
+  /// 回傳釋放的位元組數。
+  static Future<int> clearLogs() async {
+    if (!kDebugMode) return 0;
+    final directory = _directory;
+    if (directory == null) return 0;
+    flush();
+    var freed = 0;
+    for (final name in [
+      _fileName,
+      _oldFileName,
+      _memoryFileName,
+      _memoryOldFileName,
+      _nativeCrashFileName,
+    ]) {
+      final file = File('${directory.path}${Platform.pathSeparator}$name');
+      try {
+        if (await file.exists()) freed += await file.length();
+      } catch (_) {}
+    }
+    try {
+      _handle?.truncateSync(0);
+      _handle?.setPositionSync(0);
+    } catch (_) {}
+    try {
+      _memoryHandle?.truncateSync(0);
+      _memoryHandle?.setPositionSync(0);
+      _memoryBytes = 0;
+      _memoryAppend(_memoryCsvHeader);
+    } catch (_) {}
+    for (final name in [
+      _oldFileName,
+      _memoryOldFileName,
+      _nativeCrashFileName,
+    ]) {
+      try {
+        final file = File('${directory.path}${Platform.pathSeparator}$name');
+        if (file.existsSync()) file.deleteSync();
+      } catch (_) {}
+    }
+    _write('${_stamp()} I logs cleared freed=${freed ~/ 1024}KB');
+    return freed;
   }
 
   static void _write(String line) {
