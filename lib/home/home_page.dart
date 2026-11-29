@@ -19,6 +19,7 @@ import '../search/passage_resolver.dart';
 import '../common/app_lifecycle.dart';
 import '../common/app_log.dart';
 import '../common/cbeta_http_client.dart';
+import '../common/perf_log.dart';
 import '../download/catalog_cache.dart';
 import '../download/download_status_ui.dart';
 import '../settings/display_settings.dart';
@@ -128,6 +129,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
   /// 正在做第二階段展開的作品，避免連續點擊同一部經重複解析。
   final Set<String> _expandingOfflineWorks = {};
+
+  /// `search.scroll` 節點節流：捲動事件每幀都來，只每 2 秒標一次。
+  DateTime? _lastScrollPerfAt;
 
   /// 主頁字典搜尋結果中當前展開的詞典 ID，用於實現互斥展開。
   final Set<String> _expandedDictionaryIds = {};
@@ -269,8 +273,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _loadHomeSections();
     _fodictBaseDirTask = _loadFodictBaseDir();
     unawaited(_checkForAppUpdate(promptIfAvailable: true));
-    // 經目查詢改走本地全量目錄,先暖好，第一次搜尋才不用等解析 4 MB JSON。
-    unawaited(CatalogCache.instance.load().catchError((_) {}));
+    // 經目查詢改走本地全量目錄。這裡刻意等首帧畫完才開始：解析 4.4 MB JSON
+    // 即使是 compute，也要先把 asset 讀進記憶體並搬過 isolate 邊界，搶在
+    // 首帧前面只會把白屏拖長（perf.log 實測首帧因此被推到 8.6 秒之後）。
+    WidgetsBinding.instance.endOfFrame.then((_) {
+      if (!mounted) return;
+      unawaited(CatalogCache.instance.load().catchError((_) {}));
+    });
     // 離線模式要在第一次搜尋前就知道狀態；main() 已先載入，這裡再保險一次。
     _lastOfflineMode = offlineMode;
     offlineModeListenable.addListener(_onOfflineModeChanged);
@@ -852,6 +861,20 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
   void _onResultsScroll() {
     if (!resultsScrollController.hasClients) return;
+    // 捲動開始時標一次節點（2 秒內只標一次）：之後的 `frame` 視窗會帶
+    // `at=search.scroll`，關鍵字搜尋結果「上下滑不動」時就能直接看出是
+    // 這一列的 buildMax 爆掉，還是其實沒有掉幀。
+    final now = DateTime.now();
+    final last = _lastScrollPerfAt;
+    if (last == null || now.difference(last) >= const Duration(seconds: 2)) {
+      _lastScrollPerfAt = now;
+      PerfLog.mark(
+        'search.scroll',
+        detail:
+            'groups=$keywordVisibleGroups/$_keywordTotalGroups '
+            'results=${results.length}',
+      );
+    }
     if (resultsScrollController.position.extentAfter >= 400) return;
     // 離線掃描的結果是自己累積上來的,捲到底就再放行一頁作品卡片。
     if (offlineSearchActive) {
@@ -907,6 +930,12 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     AppLog.op(
       'search',
       note: '${offlineMode ? 'off' : 'net'}${aiMode ? ' ai' : ''}',
+    );
+    PerfLog.mark(
+      'search.submit',
+      detail:
+          'mode=${offlineMode ? 'offline' : 'online'}'
+          '${aiMode ? ' ai' : ''} q=$rawInput',
     );
     final token = ++requestToken;
     _searchLog(
@@ -1093,7 +1122,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       // 同一個字重送：既有會話的結果直接畫回去。
       _publishOfflineScan(offlineSearchSession!.current);
     }
-
+    PerfLog.mark('search.dispatch', detail: 'reuse=$reuseOfflineScan q=$query');
     unawaited(_loadKeywordResults(query, token));
     unawaited(_loadCatalogSearchResults(query, token));
     unawaited(_loadDictionarySearchResults(query, token));
@@ -1245,6 +1274,12 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
           hasMore: hasMore,
         );
       });
+      PerfLog.mark(
+        'search.online',
+        detail:
+            'results=${results.length} total=$totalFound '
+            'hits=$totalTermHits hasMore=$hasMore',
+      );
       // 搜索結果默認全部折叠（只列經名清單），不自動展開第一部經。
     } catch (error) {
       _serverSlowTimer?.cancel();
@@ -1287,6 +1322,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         return;
       }
       _searchLog('keyword error: $error');
+      PerfLog.mark('search.error', detail: 'q=$query');
       setState(() => keywordSearchError = '全文搜尋失敗：$error');
     } finally {
       _searchLog(
@@ -1561,6 +1597,12 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     final expandKey = '$work:$juanKey';
     if (!_expandingOfflineWorks.add(expandKey)) return;
     AppLog.op('offline.expand');
+    // 展開要在主 isolate 解析整卷 HTML，是「點一下結果就卡住」的主要來源；
+    // `at=search.expand` 讓接下來那幾個 frame 視窗能對到真實原因。
+    PerfLog.mark(
+      'search.expand',
+      detail: 'work=$work juan=$juanKey hits=${hits.length}',
+    );
     unawaited(() async {
       try {
         final passages = await expandOfflineWork(
@@ -1576,6 +1618,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         if (passages.isNotEmpty) {
           AppLog.op('offline.expand.done', note: 'passages=${passages.length}');
         }
+        PerfLog.mark(
+          'search.expand.done',
+          detail: 'work=$work juan=$juanKey passages=${passages.length}',
+        );
         if (!mounted) return;
         if (identical(offlineSearchSession, session)) {
           session.applyJuanPassages(work, juanKey, passages);
@@ -1664,7 +1710,8 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _pendingOfflineProgress = progress;
       return;
     }
-    if (progress.finished && !_scanFinishHandled) {
+    final finishNow = progress.finished && !_scanFinishHandled;
+    if (finishNow) {
       _scanFinishHandled = true;
       _schedulePostScanCleanup();
     }
@@ -1694,6 +1741,25 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       // 掃描中途只重畫進度行與正文結果卡；經目／字典分區不在這條通知上。
       applyProgress();
       _offlineResultsTick.value++;
+    }
+    // 首屏出結果與整輪掃完是「卡不卡」的兩個關鍵節點：perf.log 的 frame
+    // 視窗以 `at=` 標在這兩段上時，卡頓就對應得到是哪一段在掉幀。
+    if (firstPublish) {
+      PerfLog.mark(
+        'search.firstResult',
+        detail:
+            'offline results=${progress.results.length} '
+            'scanned=${progress.scannedVolumes}/${progress.totalVolumes}',
+      );
+    }
+    if (finishNow) {
+      PerfLog.mark(
+        'search.done',
+        detail:
+            'offline results=${progress.results.length} '
+            'hits=${progress.termHits} '
+            'scanned=${progress.scannedVolumes}/${progress.totalVolumes}',
+      );
     }
     // 搜索結果默認全部折叠：掃描發布不自動撐開任何一卷，用戶點經名才展開。
 

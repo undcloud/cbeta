@@ -7,6 +7,9 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'perf_diagnostics.dart';
+import 'perf_log.dart';
+
 /// debug 期間的持久化日誌。
 ///
 /// 直接寫入 App Support 目錄（Android 為 `files/logs/app.log`），
@@ -56,7 +59,7 @@ class AppLog {
 
   static Future<void> initialize() async {
     // release 完全不建立日誌檔，避免佔用空間與任何寫入開銷。
-    if (!kDebugMode || _ready) return;
+    if (!PerfDiagnostics.enabled || _ready) return;
     try {
       final support = await getApplicationSupportDirectory();
       final directory = Directory(
@@ -97,7 +100,7 @@ class AppLog {
 
   /// 把 `debugPrint` 同步鏡射到檔案；只影響 debug build。
   static void installDebugPrintCapture() {
-    if (!kDebugMode || _captureInstalled) return;
+    if (!PerfDiagnostics.enabled || _captureInstalled) return;
     _captureInstalled = true;
     final original = debugPrint;
     debugPrint = (String? message, {int? wrapWidth}) {
@@ -109,18 +112,18 @@ class AppLog {
   }
 
   static void info(String message) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     _write('${_stamp()} I $message');
   }
 
   /// 匯入流程專用：固定前綴，方便事後直接搜 `IMPORT`。
   static void import(String message) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     _write('${_stamp()} I IMPORT $message');
   }
 
   static void error(String context, Object error, [StackTrace? stack]) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     _write('${_stamp()} E $context: $error');
     if (stack != null) {
       final lines = stack.toString().split('\n');
@@ -243,14 +246,14 @@ class AppLog {
 
   /// 匯入流程標記；時間線本身從 App 啟動就一直在跑。
   static void memoryBegin(String label) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     if (_memoryHandle == null || _memoryWatch == null) _startMemorySession();
     _memoryWrite(_row(event: 'begin', phase: _memoryPhase, note: label));
     _memoryPhase = 'begin';
   }
 
   static void memorySetPhase({required String phase, int? works, int? juans}) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     _memoryPhase = phase;
     _memoryWorks = works;
     _memoryJuans = juans;
@@ -259,7 +262,7 @@ class AppLog {
   /// 使用者操作後的記憶體快照；寫成一行 CSV，代碼見
   /// `docs/debug_logs.md` 的操作代碼表。匯入期間會附帶階段與作品/卷數。
   static void op(String code, {String? note}) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     if (_memoryWatch == null) _startMemorySession();
     final watch = _memoryWatch;
     if (watch == null) return;
@@ -284,7 +287,7 @@ class AppLog {
   ///
   /// 用在每次拆池這種高頻節點；smaps 聚合留給低頻的 [opWithNative]。
   static void opWithRss(String code, {String? note}) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     if (_memoryWatch == null) _startMemorySession();
     if (_memoryWatch == null) return;
     final rss = _statusSummary();
@@ -302,7 +305,7 @@ class AppLog {
   /// 會讀完整 smaps（實機約 1.7MB、兩千多個映射），解析本身就有配置；
   /// 只放在低頻節點，否則探針會污染它要量的原生水位。
   static void opWithNative(String code, {String? note}) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     if (_memoryWatch == null) _startMemorySession();
     if (_memoryWatch == null) return;
     final native = _nativeSummary();
@@ -321,7 +324,7 @@ class AppLog {
     int? juans,
     String? note,
   }) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     _writeTick(phase, works: works, juans: juans, note: note);
   }
 
@@ -333,7 +336,7 @@ class AppLog {
   /// 一次（字體滑桿一次拖動會觸發十幾次 `update`），不同 label 各自計時。
   /// 沒開日誌檔（測試、release）時直接跳過，不留下 pending timer。
   static void tickLater(String label, {String? note, int delayMs = 800}) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     if (_memoryWatch == null) _startMemorySession();
     if (_memoryWatch == null) return;
     _settleNotes[label] = note;
@@ -358,7 +361,7 @@ class AppLog {
   }
 
   static void memoryEnd(String note, {int? works, int? juans}) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     _flushCallStats();
     _memoryWrite(
       _row(event: 'end', phase: 'end', works: works, juans: juans, note: note),
@@ -381,7 +384,7 @@ class AppLog {
     bool purge = true,
     bool gcAll = false,
   }) async {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     try {
       final base = await _serviceBase();
       if (base == null) return;
@@ -498,7 +501,7 @@ class AppLog {
   /// VM service，直接跳過。回傳 `gc=前->後MB`，掉很多就證明那是堆高水位
   /// 而非洩漏。
   static Future<String> forceFullGc(String label) async {
-    if (!kDebugMode) return '';
+    if (!PerfDiagnostics.enabled) return '';
     try {
       final base = await _serviceBase();
       if (base == null) return '';
@@ -532,7 +535,7 @@ class AppLog {
   /// 直接給出 worker 的 used/capacity：`w=4 …` 很大就是 worker 的堆，
   /// 都很小則剩下的都在原生配置器／VM 保留區，不必再往 Dart 物件找。
   static Future<void> sampleIsolateHeaps(String label) async {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     try {
       final base = await _serviceBase();
       if (base == null) return;
@@ -703,7 +706,7 @@ class AppLog {
   /// 不帶 GC、不用 allocation profile，避免取樣本身干擾被測流程。
   /// 回傳 `heap=used/capacityMB`；取不到時回空字串。
   static Future<String> heapSample() async {
-    if (!kDebugMode) return '';
+    if (!PerfDiagnostics.enabled) return '';
     try {
       final base = await _serviceBase();
       if (base == null) return '';
@@ -723,7 +726,7 @@ class AppLog {
   /// 解壓期每 5 秒取樣：RSS 拆分 + 按標籤聚合的映射總量（只取 scudo 與
   /// 匿名頁，避免把 top5 的長列表塞進每個樣本）。取不到時回空字串。
   static String nativeLabels() {
-    if (!kDebugMode) return '';
+    if (!PerfDiagnostics.enabled) return '';
     try {
       final blocks = _smapsBlocks();
       if (blocks == null) return '';
@@ -996,7 +999,7 @@ class AppLog {
   /// 巢狀關係只記直接上層（`p=`），併發的 async 呼叫不會互相汙染歸屬。
   /// release 模式直接執行 [body]，不建立 Stopwatch、不寫日誌。
   static Future<T> traced<T>(String name, Future<T> Function() body) async {
-    if (!kDebugMode) return body();
+    if (!PerfDiagnostics.enabled) return body();
     final call = _beginCall(name);
     var failed = false;
     try {
@@ -1012,7 +1015,7 @@ class AppLog {
   }
 
   static T tracedSync<T>(String name, T Function() body) {
-    if (!kDebugMode) return body();
+    if (!PerfDiagnostics.enabled) return body();
     final call = _beginCall(name);
     var failed = false;
     try {
@@ -1078,7 +1081,7 @@ class AppLog {
     int entryRss,
     bool failed,
   ) {
-    if (!kDebugMode) return;
+    if (!PerfDiagnostics.enabled) return;
     if (_memoryWatch == null) _startMemorySession();
     final deltaKb = _currentRss() - entryRss;
     final stat = _callStats.putIfAbsent(name, _CallStat.new);
@@ -1246,7 +1249,7 @@ class AppLog {
   ///
   /// 應用分身等情境下檔案分享/`run-as` 可能不可用，UI 直接顯示內容最保險。
   static Future<String> tail({int maxLines = 150}) async {
-    if (!kDebugMode) return '';
+    if (!PerfDiagnostics.enabled) return '';
     final path = _file?.path;
     if (path == null) return '日誌尚未初始化';
     try {
@@ -1263,7 +1266,7 @@ class AppLog {
 
   /// Android 原生/Java 未捕獲異常的記錄；不存在時回傳空字串。
   static Future<String> crashTail({int maxLines = 200}) async {
-    if (!kDebugMode) return '';
+    if (!PerfDiagnostics.enabled) return '';
     final directory = _directory;
     if (directory == null) return '';
     try {
@@ -1283,7 +1286,7 @@ class AppLog {
 
   /// `memory.log` 最後 [maxLines] 行；不存在時回傳空字串。
   static Future<String> memoryTail({int maxLines = 400}) async {
-    if (!kDebugMode) return '';
+    if (!PerfDiagnostics.enabled) return '';
     return _tailFile(_memoryFileName, maxLines);
   }
 
@@ -1305,7 +1308,7 @@ class AppLog {
 
   /// 可匯出的日誌檔（含輪替前一份與 Android 原生崩潰記錄）。
   static Future<List<String>> exportFiles() async {
-    if (!kDebugMode) return const [];
+    if (!PerfDiagnostics.enabled) return const [];
     final directory = _directory;
     if (directory == null) return const [];
     final paths = <String>[];
@@ -1323,6 +1326,15 @@ class AppLog {
         }
       } catch (_) {}
     }
+    // perf.log 由 PerfLog 管理（與 AppLog 共用同一個日誌目錄）。
+    for (final name in ['perf.log', 'perf.log.1']) {
+      final file = File('${directory.path}${Platform.pathSeparator}$name');
+      try {
+        if (await file.exists() && await file.length() > 0) {
+          paths.add(file.path);
+        }
+      } catch (_) {}
+    }
     return paths;
   }
 
@@ -1331,7 +1343,7 @@ class AppLog {
   /// 移回檔首，後續寫入不受影響；輪替舊檔直接刪除。
   /// 回傳釋放的位元組數。
   static Future<int> clearLogs() async {
-    if (!kDebugMode) return 0;
+    if (!PerfDiagnostics.enabled) return 0;
     final directory = _directory;
     if (directory == null) return 0;
     flush();
@@ -1369,6 +1381,8 @@ class AppLog {
       } catch (_) {}
     }
     _write('${_stamp()} I logs cleared freed=${freed ~/ 1024}KB');
+    // perf.log 由 PerfLog 自己持有句柄，這裡另外清；它會就地清空並保留表頭。
+    freed += await PerfLog.clear();
     return freed;
   }
 

@@ -21,6 +21,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.renderer.FlutterUiDisplayListener
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -35,11 +36,23 @@ class MainActivity : FlutterActivity() {
     private val downloadChannelName = "xuefo/download_notifications"
     private val lifecycleChannelName = "xuefo/app_lifecycle"
     private val mirrorStorageChannelName = "xuefo/mirror_storage"
+    private val startupChannelName = "xuefo/startup"
     private var downloadChannel: MethodChannel? = null
     private var pendingOpenDownloadManager = false
     private val mirrorIoExecutor = Executors.newSingleThreadExecutor()
     private var pendingPickZipResult: MethodChannel.Result? = null
     private var crashLoggerInstalled = false
+
+    /**
+     * 原生側看到的第一幀時刻（相對進程啟動的毫秒）。0 表示還沒到。
+     *
+     * 來源是 Flutter 的 `FlutterActivity` 首幀回調——engine 認為首幀可以上屏時
+     * 就記，比 Dart 的 `FrameTiming` 更貼近「引擎結束工作」的時刻。和 Dart 的
+     * `firstFrame` 對照，能分辨「引擎早就好、在等 Android 合成器」還是
+     * 「引擎本身就慢」。
+     */
+    @Volatile
+    private var nativeFirstFrameMs: Long = 0
 
     /** 只有 debug 安裝包才寫 native_crash.log。 */
     private val isDebugBuild: Boolean
@@ -53,6 +66,52 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         if (isDebugBuild) installCrashLogger()
+        // 原生側首幀：`FlutterUiDisplayListener` 在 engine 認為畫面可以顯示時
+        // 觸發（比 Dart `FrameTiming` 更接近「引擎結束工作」）。和 Dart 的
+        // `firstFrame` 對照，能分辨「引擎早就好、在等 Android 合成器」還是
+        // 「引擎本身就慢」。
+        flutterEngine.renderer.addIsDisplayingFlutterUiListener(
+            object : FlutterUiDisplayListener {
+                override fun onFlutterUiDisplayed() {
+                    val start = XuefoApplication.processStartElapsedRealtime
+                    if (nativeFirstFrameMs <= 0 && start > 0) {
+                        nativeFirstFrameMs =
+                            android.os.SystemClock.elapsedRealtime() - start
+                    }
+                }
+
+                override fun onFlutterUiNoLongerDisplayed() {}
+            },
+        )
+        // 啟動耗時診斷：`elapsedRealtimeSinceProcessStart` 回傳「進程啟動到現在」
+        // 的毫秒數，Dart 側在 main() 最開頭取一次，就是
+        // 「引擎載入 + dex 驗證 + FlutterActivity 初始化」這段黑箱時長
+        // ——perf.log 從 Dart main() 才開始算，看不到它。
+        //
+        // `nativeFirstFrame` 是原生側看到的第一幀（Flutter 回報首幀時寫）。
+        // 它和 Dart 的 `firstFrame` 對照，能分辨「Flutter 早就畫完但在等
+        // Android 合成器」還是「Flutter 自己就很慢」。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            startupChannelName,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "elapsedRealtimeSinceProcessStart" -> {
+                    val start = XuefoApplication.processStartElapsedRealtime
+                    result.success(
+                        if (start <= 0) {
+                            -1L
+                        } else {
+                            android.os.SystemClock.elapsedRealtime() - start
+                        },
+                    )
+                }
+                "nativeFirstFrame" -> {
+                    result.success(nativeFirstFrameMs)
+                }
+                else -> result.notImplemented()
+            }
+        }
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             channelName,
@@ -269,13 +328,10 @@ class MainActivity : FlutterActivity() {
                 "exportDebugLogToDownloads" -> {
                     mirrorIoExecutor.execute {
                         try {
-                            val location = if (Build.VERSION.SDK_INT >=
-                                Build.VERSION_CODES.Q
-                            ) {
-                                exportDebugLogToDownloads()
-                            } else {
-                                null
-                            }
+                            // 不再限制 Android 10+：9 及以下改寫 App 專屬外部目錄
+                            // （見 writeExternalFilesLog）。release 包無法 run-as，
+                            // 舊設備又沒有 MediaStore.Downloads，這是唯一取回路徑。
+                            val location = exportDebugLogToDownloads()
                             runOnUiThread { result.success(location) }
                         } catch (error: Exception) {
                             runOnUiThread {
@@ -465,8 +521,13 @@ class MainActivity : FlutterActivity() {
      *
      * `memory.log` 已經是 CSV；`memory.log.1` 可能是舊版 key=value 格式，
      * 這裡一併轉成同一張表，匯出檔只有一個表頭，可直接用表格軟體開啟。
+     *
+     * **不再限制 Android 10+。** 這台 TRT-AL00 是 Android 8.1／9（API ≤28），
+     * 沒有 `MediaStore.Downloads`；若沿用 `@RequiresApi(Q)`，App 在 `main()`
+     * 與切背景時的自動匯出會被整段跳過，`Download/xuefo_logs/` 永遠是空的
+     * （實測 `adb pull` 拿到的是 shell 的 `run-as ... not debuggable` 錯誤，
+     * 不是日誌）。9 及以下改寫 App 專屬外部目錄，見 [saveExported]。
      */
-    @RequiresApi(Build.VERSION_CODES.Q)
     private fun exportDebugLogToDownloads(): String? {
         val logsDir = File(filesDir, "logs")
         if (!logsDir.exists()) return null
@@ -475,22 +536,34 @@ class MainActivity : FlutterActivity() {
         val crashLog = File(logsDir, "native_crash.log")
         val memoryLog = File(logsDir, "memory.log")
         val memoryOldLog = File(logsDir, "memory.log.1")
+        val perfLog = File(logsDir, "perf.log")
+        val perfOldLog = File(logsDir, "perf.log.1")
         val hasApp = appLog.exists() && appLog.length() > 0
         val hasOld = oldLog.exists() && oldLog.length() > 0
         val hasCrash = crashLog.exists() && crashLog.length() > 0
         val hasMemory = memoryLog.exists() && memoryLog.length() > 0
         val hasMemoryOld = memoryOldLog.exists() && memoryOldLog.length() > 0
-        if (!hasApp && !hasOld && !hasCrash && !hasMemory && !hasMemoryOld) {
+        val hasPerf = perfLog.exists() && perfLog.length() > 0
+        val hasPerfOld = perfOldLog.exists() && perfOldLog.length() > 0
+        if (!hasApp && !hasOld && !hasCrash && !hasMemory &&
+            !hasMemoryOld && !hasPerf && !hasPerfOld
+        ) {
             return null
         }
 
-        val resolver = contentResolver
-        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        resolver.delete(
-            collection,
-            "${MediaStore.MediaColumns.RELATIVE_PATH}=?",
-            arrayOf(logRelativePath),
-        )
+        // Android 10+：寫入前先清空該目錄舊檔，避免 MediaStore 自動改名產生
+        // `(1)` 之類的重複檔。9 及以下沒有 MediaStore.Downloads（類別本身在
+        // API 29 才加入，直接引用會 NoClassDefFoundError），跳過清理，改由
+        // writeExternalFilesLog 覆寫同名檔。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = contentResolver
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            resolver.delete(
+                collection,
+                "${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+                arrayOf(logRelativePath),
+            )
+        }
 
         // 兩個檔案總是都產生，即使某一邊沒有內容也寫明原因，
         // 避免使用者以為匯出壞掉或版本不對。
@@ -522,11 +595,45 @@ class MainActivity : FlutterActivity() {
             appendTail(debug, crashLog, 400)
         }
 
+        // perf.log 是毫秒粒度的啟動／卡頓時間線；接在 debug 檔後面，
+        // 這樣「啟動慢、關鍵字卡頓」只需要看一個檔案。
+        if (hasPerfOld || hasPerf) {
+            debug.append("\n===== perf.log（啟動耗時與卡頓幀）=====\n")
+            if (hasPerfOld) appendTail(debug, perfOldLog, 400)
+            if (hasPerf) appendTail(debug, perfLog, 2000)
+        }
+
         val saved = mutableListOf<String>()
         val header = buildLogHeader(logsDir)
-        saved.add(writePublicLog("xuefo_memory_log.txt", header + memory.toString()))
-        saved.add(writePublicLog("xuefo_debug_log.txt", header + debug.toString()))
+        saved.add(saveExported("xuefo_memory_log.txt", header + memory.toString()))
+        saved.add(saveExported("xuefo_debug_log.txt", header + debug.toString()))
         return saved.joinToString("，")
+    }
+
+    /**
+     * 依裝置版本選擇匯出位置：
+     * - Android 10+：MediaStore 寫進公有 `Download/xuefo_logs/`。
+     * - Android 9 及以下：沒有 `MediaStore.Downloads`，改寫 App 專屬外部目錄
+     *   `Android/data/<包名>/files/Download/xuefo_logs/`。release 包無法
+     *   `run-as`，這是舊設備唯一能被 `adb pull` 直接取回的路徑。
+     */
+    private fun saveExported(fileName: String, content: String): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            writePublicLog(fileName, content)
+        } else {
+            writeExternalFilesLog(fileName, content)
+        }
+
+    private fun writeExternalFilesLog(fileName: String, content: String): String {
+        val external = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: getExternalFilesDir(null)
+            ?: throw IllegalStateException("外部儲存不可用")
+        val dir = File(external, "xuefo_logs")
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw IllegalStateException("無法建立 ${dir.absolutePath}")
+        }
+        File(dir, fileName).writeText(content)
+        return "${dir.absolutePath}/$fileName"
     }
 
     /** 匯出檔頭：確認手機跑的是哪一版、安裝時間、私有日誌是否存在。 */
@@ -556,6 +663,8 @@ class MainActivity : FlutterActivity() {
             "app.log.1",
             "memory.log",
             "memory.log.1",
+            "perf.log",
+            "perf.log.1",
             "native_crash.log",
         )
         val listing = names.joinToString(" ") { name ->

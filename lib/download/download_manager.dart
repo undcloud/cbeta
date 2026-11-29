@@ -121,18 +121,21 @@ class DownloadManager extends ChangeNotifier {
   }
 
   Future<void> initialize() async {
-    await CatalogCache.instance.load();
-    try {
-      final meta = await catalogStore.readMeta();
-      _catalogRelease = meta.releaseVersion.isEmpty
-          ? null
-          : meta.releaseVersion;
-    } catch (error) {
-      debugPrint('Catalog release load failed: $error');
-    }
-    final savedQueue = await downloadStore.loadQueue();
-    final savedVersions = await downloadStore.loadVersions();
-    final savedWorkJuans = await downloadStore.loadWorkJuans();
+    // 經目與三個下載存檔互不相依，一起發出去；低端機上一次磁碟／asset 讀取
+    // 都是幾十到幾百毫秒，串行 await 等於把它們疊起來算總時間。
+    // `CatalogCache.load()` 仍要在 `_expectedJuans` 被用到之前完成（下面
+    // `_isItemComplete` 會查它），所以等 Future.wait 一併回來。
+    final results = await Future.wait<Object?>([
+      CatalogCache.instance.load(),
+      _readCatalogRelease(),
+      downloadStore.loadQueue(),
+      downloadStore.loadVersions(),
+      downloadStore.loadWorkJuans(),
+    ]);
+    _catalogRelease = results[1] as String?;
+    final savedQueue = results[2] as List<DownloadGroup>;
+    final savedVersions = results[3] as Map<String, LocalVersion>;
+    final savedWorkJuans = results[4] as Map<String, List<String>>;
     _queue
       ..clear()
       ..addAll(_normalizeQueue(savedQueue));
@@ -158,6 +161,17 @@ class DownloadManager extends ChangeNotifier {
       _status = DownloadStatus.pending;
     }
     notifyListeners();
+  }
+
+  /// 讀經目版本戳記；失敗只記一行，不影響下載管理可用性。
+  Future<String?> _readCatalogRelease() async {
+    try {
+      final meta = await catalogStore.readMeta();
+      return meta.releaseVersion.isEmpty ? null : meta.releaseVersion;
+    } catch (error) {
+      debugPrint('Catalog release load failed: $error');
+      return null;
+    }
   }
 
   bool isWorkDownloaded(String work) {

@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart' show rootBundle;
 
 enum ScriptKind { simplified, traditional, mixed, neutral }
@@ -33,6 +34,13 @@ class ConversionResult {
 class SimplifiedTraditionalConverter {
   static const _maxCandidates = 50;
   static const _maxCandidatesPerSegment = 3;
+
+  /// 简繁表是否已载入。
+  ///
+  /// 表在首帧之后才在背景加载（它只影响「显示出来的字」，不影响首帧结构）。
+  /// 界面可以监听它，载入完成后重建一次，把已显示的原文换成转换后的字。
+  /// 未载入时所有转换方法都原样返回输入，不会显示错误的字。
+  static final ValueNotifier<bool> ready = ValueNotifier<bool>(false);
 
   static Map<String, List<String>> _mapping = const {};
   static Map<String, List<String>> _reverseMapping = const {};
@@ -86,46 +94,31 @@ class SimplifiedTraditionalConverter {
   }
 
   static Future<void> load() async {
-    final dictionary =
-        jsonDecode(
-              await _loadAssetString(
-                'assets/hanzi_simplified_to_traditional.json',
-              ),
-            )
-            as Map<String, dynamic>;
+    // 四份表互不相依，asset 讀取一起發出去；低端機上一次 asset load 就可能
+    // 幾百毫秒，串行 await 等於把它們疊加起來（perf.log 實測整個 load 762ms，
+    // 而它卡在首幀之前）。
+    final raws = await Future.wait([
+      _loadAssetString('assets/hanzi_simplified_to_traditional.json'),
+      _loadAssetString('assets/hanzi_traditional_to_simplified.json'),
+      _loadAssetString('assets/phrases_simplified_to_traditional.json'),
+      _loadAssetString('assets/phrases_traditional_to_simplified.json'),
+    ]);
+    final dictionary = jsonDecode(raws[0]) as Map<String, dynamic>;
     _mapping = dictionary.map(
       (key, value) => MapEntry(key, _candidateList(value, key)),
     );
 
-    final reverseDictionary =
-        jsonDecode(
-              await _loadAssetString(
-                'assets/hanzi_traditional_to_simplified.json',
-              ),
-            )
-            as Map<String, dynamic>;
+    final reverseDictionary = jsonDecode(raws[1]) as Map<String, dynamic>;
     _reverseMapping = reverseDictionary.map(
       (key, value) => MapEntry(key, _candidateList(value, key)),
     );
 
-    final simplifiedPhrases =
-        jsonDecode(
-              await _loadAssetString(
-                'assets/phrases_simplified_to_traditional.json',
-              ),
-            )
-            as Map<String, dynamic>;
+    final simplifiedPhrases = jsonDecode(raws[2]) as Map<String, dynamic>;
     _simplifiedPhrases = simplifiedPhrases.map(
       (key, value) => MapEntry(key, _candidateList(value, key)),
     );
 
-    final traditionalPhrases =
-        jsonDecode(
-              await _loadAssetString(
-                'assets/phrases_traditional_to_simplified.json',
-              ),
-            )
-            as Map<String, dynamic>;
+    final traditionalPhrases = jsonDecode(raws[3]) as Map<String, dynamic>;
     _traditionalPhrases = traditionalPhrases.map(
       (key, value) => MapEntry(key, _candidateList(value, key)),
     );
@@ -152,6 +145,7 @@ class SimplifiedTraditionalConverter {
         if (key.runes.length == 1) key.runes.first,
     };
     clearDisplayCaches();
+    ready.value = true;
   }
 
   static List<String> _candidateList(dynamic value, String key) {

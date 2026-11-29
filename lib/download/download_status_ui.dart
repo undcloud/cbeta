@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, defaultTargetPlatform, kDebugMode, kIsWeb;
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, PlatformException;
 import 'package:share_plus/share_plus.dart';
 import '../common/app_log.dart';
+import '../common/perf_diagnostics.dart';
+import '../common/perf_log.dart';
 import '../dictionary/fodict_download_manager.dart';
 import '../download/download_manager.dart';
 import '../download/download_models.dart';
@@ -427,7 +429,7 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
         ..._buildMirrorProgress(context)
       else
         ..._buildCbetaProgress(context),
-      if (kDebugMode &&
+      if (PerfDiagnostics.enabled &&
           !kIsWeb &&
           defaultTargetPlatform == TargetPlatform.android)
         ..._buildLocalZipDebug(),
@@ -551,13 +553,17 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
     final appTail = await AppLog.tail();
     final crashTail = await AppLog.crashTail();
     final memoryTail = await AppLog.memoryTail();
+    final perfTail = await PerfLog.tail();
     final sections = <String>[
+      if (perfTail.isNotEmpty) '===== perf.log =====\n$perfTail',
       if (memoryTail.isNotEmpty) '===== memory.log =====\n$memoryTail',
       if (appTail.isNotEmpty) appTail,
       if (crashTail.isNotEmpty) '===== native_crash.log =====\n$crashTail',
     ];
     final text = sections.join('\n\n');
     final shortSections = <String>[
+      if (perfTail.isNotEmpty)
+        '===== perf.log =====\n${_tailLines(perfTail, 60)}',
       if (memoryTail.isNotEmpty)
         '===== memory.log =====\n${_tailLines(memoryTail, 80)}',
       _tailLines(appTail, 60),
@@ -569,7 +575,9 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text(displayText('日誌（memory.log + app.log 最後 150 行）', context)),
+        title: Text(
+          displayText('日誌（perf.log + memory.log + app.log 最後 150 行）', context),
+        ),
         content: SizedBox(
           width: double.maxFinite,
           height: 420,
@@ -649,7 +657,7 @@ class _DownloadStatusPanelState extends State<_DownloadStatusPanel> {
         title: Text(displayText('刪除日誌（debug）', dialogContext)),
         content: Text(
           displayText(
-            '將清空 app.log、memory.log 與崩潰記錄（含輪替的舊檔）。'
+            '將清空 app.log、perf.log、memory.log 與崩潰記錄（含輪替的舊檔）。'
             '建議先匯出或存檔再刪除。',
             dialogContext,
           ),

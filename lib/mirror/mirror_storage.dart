@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../common/perf_diagnostics.dart';
+
 /// 鏡像暫存與匯出。
 ///
 /// Android 10+ 用 MediaStore 写入公有 `Download/Fodian`，不需要儲存權限；
@@ -113,7 +115,7 @@ class MirrorStorage {
   /// 與詳細的 `Download/xuefo_logs/xuefo_debug_log.txt`（app.log 與崩潰記錄），
   /// 回傳兩者路徑；失敗時拋出 [PlatformException]。
   static Future<String?> exportDebugLogToDownloads() async {
-    if (!kDebugMode || !_android) return null;
+    if (!PerfDiagnostics.enabled || !_android) return null;
     try {
       return await _channel.invokeMethod<String>('exportDebugLogToDownloads');
     } on MissingPluginException {

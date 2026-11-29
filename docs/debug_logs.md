@@ -1,8 +1,35 @@
 # Debug 日誌與 adb 取回
 
-本文件說明 debug 版 App 會寫哪些日誌、如何從裝置取回、以及每個檔案怎麼看。
-**release 版完全不寫日誌**（`AppLog.initialize` 直接 return，Android 原生
-crash logger 也只在 `FLAG_DEBUGGABLE` 安裝包掛載）。
+本文件說明 App 會寫哪些日誌、如何從裝置取回、以及每個檔案怎麼看。
+
+**release 版預設不寫日誌**，但**可以開啟**——這點很重要，因為「啟動慢」這類
+問題**必須在 release 上量才準**：debug 包帶著 79.7 MB 的 `kernel_blob.bin`
+（Dart JIT 位元組碼），冷啟動要走完整個 JIT 流程，實測比 release 慢 4 倍以上。
+也就是說，在 debug 包上追啟動耗時，追的其實是 debug 的假象。
+
+開啟方式（實作見 `lib/common/perf_diagnostics.dart`）：
+
+```bash
+# 打一支專用的「診斷版 release」
+flutter build apk --release --dart-define=BENCHMARK_LOGS=true
+```
+
+`BENCHMARK_LOGS` 是**編譯期常數**，這點很關鍵：關閉時 Dart AOT 能證明
+`PerfDiagnostics.enabled == false`，把整套日誌分支、日誌字串、CSV 表頭全部
+移除。實測差別（armeabi-v7a release）：
+
+| | APK | `libapp.so` | `perf.log` 等字串 |
+| --- | --- | --- | --- |
+| 正式包（無旗標） | 49.59 MB | 9,634,396 | **0** |
+| 診斷包（有旗標） | 49.88 MB | 9,945,692 | 有 |
+
+**所以正式包不會因為這個功能變大或變慢。** 早期版本曾用「執行期標記檔」
+（`files/logs/.enable-release-logs`）開關，那種做法需要可變狀態，AOT 無法
+判死，實測**有無旗標的包位元組完全相同**（都 52,307,238 bytes），等於正式包
+白白背著整套日誌程式碼——已移除。
+
+debug 包不受影響，一律開啟。Android 原生 crash logger 仍只在
+`FLAG_DEBUGGABLE` 安裝包掛載。
 
 已做過的記憶體實驗與量到的效果（含已否定的方案）記在
 [memory_experiments.md](memory_experiments.md)，動新實驗前先看那張表。
@@ -20,6 +47,7 @@ crash logger 也只在 `FLAG_DEBUGGABLE` 安裝包掛載）。
 | `app.log` | 一般事件、每部/每批明細、索引階段起止，上限 4 MB | App 啟動時追加；超過 4 MB 輪替為 `app.log.1` |
 | `app.log.1` | 上一份 app.log | 再輪替時覆蓋 |
 | `native_crash.log` | Kotlin 未捕獲例外 | 發生時追加；原生 OOM/SIGSEGV 通常沒有 |
+| `perf.log` | 毫秒粒度的「速度」時間線：啟動各階段耗時 ＋ 每秒繪製幀彙總（見第五節） | debug App 啟動時建立並一直追加；上限 2 MB，超過輪替為 `perf.log.1` |
 
 `memory.log` 在 debug App 啟動後就會持續寫入（每 5 秒一列 CSV），不需要先跑
 匯入；匯入開始／結束只是插入 `event=begin` 與 `event=end` 兩列。App 被殺掉後
@@ -36,7 +64,20 @@ debug 版會**自動**把日誌寫到公有 `Download/xuefo_logs/`：
 - App 退到背景時再刷新一次（操作軌跡因此可直接 pull）。
 
 所以正常不需要點按鈕。面板的「存到 Download（debug）」只是手動立刻刷新一份。
-公有目錄（Android 10+，寫入前先清空該目錄舊檔）會有**兩個分開的檔案**。
+
+**匯出位置依 Android 版本不同**（`MainActivity.saveExported`）：
+
+- **Android 10+**：`MediaStore.Downloads` → 公有 `/sdcard/Download/xuefo_logs/`。
+- **Android 9 及以下**（例如 TRT-AL00 Android 8.1）：沒有
+  `MediaStore.Downloads`（該類別 API 29 才加入），改寫 App 專屬外部目錄
+  `/storage/emulated/0/Android/data/io.gitee.undclouds.cbeta/files/Download/xuefo_logs/`。
+  這個目錄 `adb pull` 可直接讀、不需 root 或儲存權限。
+  **注意**：舊版程式碼把整個匯出用 `@RequiresApi(Q)` 包住，Android 9 及以下
+  `main()` 的自動匯出會被整段跳過，`Download/xuefo_logs/` 永遠是空的——此時
+  `adb pull` 拿到的會是同名的 shell 錯誤檔（`run-as: ... not debuggable`），
+  不是日誌。已修正。
+
+公有目錄會有**兩個分開的檔案**。
 兩個檔案開頭都有一段 `===== xuefo logs export =====` 檔頭，記錄
 `version`、`apkInstalledAt`、`logsDir` 與各私有日誌的大小（`missing`
 表示該檔不存在），可先看它確認手機跑的是哪一版。檔頭之後，
@@ -47,13 +88,28 @@ debug 版會**自動**把日誌寫到公有 `Download/xuefo_logs/`：
 | 公有檔案 | 內容 | 用途 |
 | --- | --- | --- |
 | `Download/xuefo_logs/xuefo_memory_log.txt` | `memory.log.1` + `memory.log`（合併成一張 CSV，只有一個表頭） | 簡潔，Excel／Numbers 直接開，先看這個 |
-| `Download/xuefo_logs/xuefo_debug_log.txt` | `app.log.1` + `app.log` + `native_crash.log` | 詳細，需要追事件時再看 |
+| `Download/xuefo_logs/xuefo_debug_log.txt` | `app.log.1` + `app.log` + `native_crash.log` + `perf.log.1` + `perf.log` | 詳細，需要追事件與「哪一段慢」時看這個 |
 
-adb 取回：
+adb 取回（Android 10+，公有 Download）：
 
 ```bat
 adb pull /sdcard/Download/xuefo_logs/xuefo_memory_log.txt ./xuefo_memory_log.txt
 adb pull /sdcard/Download/xuefo_logs/xuefo_debug_log.txt ./xuefo_debug_log.txt
+```
+
+**Android 9 及以下**（TRT-AL00 等舊機，匯出在 App 專屬外部目錄）：
+
+```bat
+adb pull /storage/emulated/0/Android/data/io.gitee.undclouds.cbeta/files/Download/xuefo_logs/xuefo_debug_log.txt
+adb pull /storage/emulated/0/Android/data/io.gitee.undclouds.cbeta/files/Download/xuefo_logs/xuefo_memory_log.txt
+```
+
+若上面兩個位置都找不到檔案，先確認裝的是帶 `BENCHMARK_LOGS=true` 的診斷包
+（正式 release 不寫日誌）。可用 `adb shell ls` 比對：
+
+```bat
+adb shell ls /sdcard/Download/xuefo_logs/
+adb shell ls /storage/emulated/0/Android/data/io.gitee.undclouds.cbeta/files/Download/xuefo_logs/
 ```
 
 應用分身（user 900）：
@@ -70,14 +126,26 @@ adb shell content query --uri content://media/external/downloads --projection _i
 adb exec-out content read --uri content://media/external/downloads/<ID> > xuefo_memory_log.txt
 ```
 
-## 三、取回方式 B：直接拉私有目錄（僅限非分身 debug 包）
+## 三、取回方式 B：直接拉私有目錄（**僅限 debug APK**）
 
-分身的 `run-as` 不可用；非分身 debug 包可以：
+`run-as` 依賴 `FLAG_DEBUGGABLE`，**release 包（含 `BENCHMARK_LOGS=true` 的診斷
+版）一律被拒絕**，會得到這樣一行錯誤而非日誌：
+
+```
+run-as: Package 'io.gitee.undclouds.cbeta' is not debuggable
+```
+
+若把這行重定向存檔（`run-as ... > perf.log`），檔案裡就只有這 61 字節的錯誤，
+很容易誤以為「日誌沒寫」。診斷版 release 請一律走**方式 A**（App 啟動 2 秒後
+會自動匯出到公有 `Download/xuefo_logs/`，切到背景時再刷新一次）。
+
+debug 包且非分身時可以用 `run-as`：
 
 ```bat
 adb exec-out run-as io.gitee.undclouds.cbeta cat files/logs/memory.log > memory.log
 adb exec-out run-as io.gitee.undclouds.cbeta cat files/logs/memory.log.1 > memory.log.1
 adb exec-out run-as io.gitee.undclouds.cbeta cat files/logs/app.log > app.log
+adb exec-out run-as io.gitee.undclouds.cbeta cat files/logs/perf.log > perf.log
 adb exec-out run-as io.gitee.undclouds.cbeta cat files/logs/native_crash.log > native_crash.log
 ```
 
@@ -583,14 +651,203 @@ publish` 與 `render sections`／`building dictionary section` 的行數會同�
 `memory.log` 上限 4 MB、每列 `flushSync`：長跑途中不輪替；即使程序被系統殺掉，
 重開 App 時 `main()` 會自動匯出，`memory.log`（或已被輪替的 `.1`）都能取出。
 
-## 五、常見問題
+## 五、perf.log 怎麼看（啟動慢／滑不動）
+
+`memory.log` 只看得出「記憶體有沒有漲」，看不出「哪一段慢」。`perf.log` 是
+毫秒粒度的速度時間線，專門回答低端機的兩個問題：**白屏十秒花在哪**、
+**關鍵字搜尋時是掉幀還是真的在算**。release 不建立這個檔案。
+
+CSV 欄位固定：
+
+```
+ms,kind,label,rss_mb,peak_mb,detail
+1840,phase,launch,142,142,wall=09:12:03.451 dt=0ms procOffset=1840ms
+1892,phase,binding,148,148,wall=09:12:03.503 dt=52ms
+2106,phase,logging,150,150,wall=09:12:03.717 dt=214ms
+3310,phase,services,268,275,wall=09:12:04.921 dt=1204ms
+3320,phase,runApp,268,275,wall=09:12:04.931 dt=10ms
+3651,frame,window,301,312,wall=09:12:05.262 frames=18 slow=6 jank=33% buildMax=94.2ms rasterMax=41.0ms at=runApp
+3720,phase,firstFrame,305,315,wall=09:12:05.331 dt=400ms
+9820,phase,search.submit,392,410,wall=09:12:11.431 dt=0ms mode=offline q=菩提
+```
+
+- `ms`：**從行程啟動**算起的毫秒，不是從 Dart `main()`。`main()` 第一行的
+  `PerfLog.start()` 會讀 `/proc/self/stat` 的 `starttime` 與 `/proc/uptime`
+  反推「行程已跑多久」，所以第一列 `launch` 的 `ms` 就是使用者看到白屏的
+  實測時長（引擎載入＋Dart VM 起跑都算在裡面）。讀不到 `/proc` 時退回 0 起算，
+  第一列的 `procOffset=` 會顯示帶進來的前置時間（0 表示沒量到）。
+- `services` 的 `dt=1204ms` 是第一列之後最大的 `dt`：`converter`（簡繁表）等
+  初始化是**逐一**列出的，哪一步慢看它自己的 `took=`。
+- `kind=phase`：一個時間點，`label` 是節點名，`detail` 有 `dt=`（距上一節點）。
+- `kind=frame`：每約 1 秒把這段時間的繪製幀彙總成一列，出現 `phase` 列時
+  也會先強制刷一列，所以卡頓窗口會剛好落在節點之前。
+  `frames` 幀數、`slow` 超過 33ms 的幀數、`jank` 比例、`buildMax`／`rasterMax`
+  最大耗時、`at=` 這個窗口結束時所在的節點名（用來對應是「掃描中」還是
+  「首屏出結果」在掉幀）。
+- `kind=rotate`：同輪超過 2 MB 就地輪替，新檔開頭會有一列。
+- `kind=session`：每次啟動插一列分界。`perf.log` 跨多次啟動累積
+  （只有超過 2 MB 才輪替），而 `ms` 每輪都重新從行程起點算，所以看到
+  `session` 就表示下一列的 `ms` 重新起算，別把新舊兩輪接成同一條時間線。
+
+啟動節點順序（正常應依序出現）：
+
+| label | 意思 |
+| --- | --- |
+| `launch` | Dart `main()` 第一行；它的 `ms` 就是（讀得到 `/proc` 時的）白屏時長 |
+| `binding` | `WidgetsFlutterBinding.ensureInitialized()` 完成 |
+| `logging` | `AppLog` 就緒（`perf.log` 也在這之後才落盤，之前只存在記憶體） |
+| `trust` / `settings` / `offlineMode` | 憑證、顯示設定、離線模式載入（仍在首幀前） |
+| `firstFrameDeps` | 首幀需要的依賴都好了，緊接著 `runApp` |
+| `runApp` | widget 樹交出去 |
+| `firstFrame` | 第一幀**真的 raster 上螢幕**（白屏結束）；`launch → firstFrame` 就是使用者體感 |
+| `idle` | 延後初始化前的讓幀（`Future.delayed(Duration.zero)`），讓首幀先畫 |
+| `converter` / `downloadManager` / `updateManager` / `fodictDownload` / `mirrorImporter` / `indexUpdate` | 首幀之後並行跑的各項初始化 |
+| `services` | 上面這些都完成（`_initializeDeferredServices` 結束） |
+
+搜尋節點：`search.submit`（送出）→ `search.dispatch`（三條管線發出）→
+`search.firstResult`（離線首屏有結果）／`search.online`（線上回覆）→
+`search.done`（離線整輪掃完）／`search.error`。捲動結果列表時每 2 秒標一次
+`search.scroll`，點開某部經展開命中時標 `search.expand` / `search.expand.done`
+——這兩個是「上下滑不動」最常被怪罪的動作，`at=` 對得上就能立刻判斷。`search.scroll` 只在開始捲動時標
+一次（節流 2 秒），本身不做任何運算，不會干擾量測。
+
+判讀要點：
+
+- **白屏十秒**：看 `launch` 的 `ms`。它很大表示時間花在引擎／VM 起跑（與
+  Dart 程式碼無關，要往 APK 大小、abi、dex 驗證、首幀之前的原生初始化找）；
+  它很小而 `firstFrame` 很大，則是首幀之後的同步初始化在拖（逐一
+  看那幾個 `took=`／`dt=` 就能指名）。
+
+  2026-11-28 的低端機基線（`TRT-AL00`，armeabi-v7a），**改動前**：
+  `launch=118ms`、`runApp=6968ms`、`firstFrame=15585ms`。三個真凶：
+
+  - `downloadManager took=4530ms`——里面几乎全是 `CatalogCache.load()` 的
+    4.4MB `jsonDecode`（同步、卡主 isolate）。**把 `catalog.load()` 挪到
+    `runApp` 之后反而更糟**，因为首页 `initState` 会在首帧 build 期间触发它。
+    正确做法是等 `endOfFrame` 之后才 `load()`（见 `ScriptureSearchPage.initState`）。
+  - `runApp → firstFrame` 差 8617ms，两版 APK 都约 8.5s（改完是 8512ms），
+    与任何 Dart 初始化无关。**根因是 `runApp()` 末尾同步调用的
+    `scheduleWarmUpFrame()`**：它用 `lockEvents` 把事件循環鎖到第一幀畫完，
+    而 warm-up frame **不計入 `FrameTiming`**——所以 `frame` 行看到的
+    `buildMax=0.0ms` 是第二幀，誤導性極強。`idle`（`Future.delayed(zero)`）
+    之所以花 8 秒，就是被這把鎖擋住，`took=` 等於「主執行緒被首幀佔用多久」。
+
+    **2026-11-28 探針結論（第三次驗證，這次有直接證據）**：
+
+    ```
+    runApp.enter      1552ms
+    runApp            1589ms   +37ms    ← Dart 建樹完成，極快
+    probe.microtask   1632ms   +43ms    ← 微任務立刻執行
+    probe.zeroTimer   9928ms   +8296ms  ← timer 等了 8.3 秒
+    firstFrame       10874ms
+    ```
+
+    微任務 43ms 就跑 ⇒ **Dart 主執行緒是空閒的**，沒有同步程式碼在佔用它。
+    0ms timer 等 8.3 秒 ⇒ `scheduleWarmUpFrame` 的 `lockEvents` 鎖住事件佇列
+    （只鎖 timer／手勢／`scheduleTask`，不鎖微任務），直到首幀 raster 完成。
+    **所以這 8 秒是引擎／GPU 在做首幀 raster，不是 Dart 慢。**
+    字體（已證偽，`fonts` 節點在 `firstFrame` 之後）、JSON 解析、`ColorScheme`
+    （實測 1–2ms）全都不是原因。
+
+    要量「進程啟動 → Dart main()」這段（引擎載入 `libflutter.so` 31MB＋
+    `libicu_capi.so` 20MB、dex 驗證），靠原生側：`XuefoApplication.onCreate`
+    記 `SystemClock.elapsedRealtime()`，Dart 用 `xuefo/startup` channel 取回，
+    **fire-and-forget** 補寫一列 `label=procOffset`（`beforeDart=` 是關鍵數字）。
+    **不能 `await`**：實測在 `runApp()` 之前 await 這個 MethodChannel，平台訊息
+    要等引擎就緒才回應，白卡 4.4 秒（`logging → trust` 的 `dt=4423ms`）。
+
+    `label=nativeFirstFrame` 是原生 `FlutterUiDisplayListener` 記的首幀時刻
+    （`sinceProcessStart=`）。和 Dart 的 `firstFrame` 對照：
+    - 原生明顯早於 Dart → 引擎早就畫完，Dart 的 `FrameTiming` 被拖後
+    - 兩者相近 → 慢在引擎 raster 內部
+
+    **2026-11-28 最終實測（含 `procOffset` 與 `nativeFirstFrame`）**：
+
+    debug 包（`BENCHMARK_LOGS` 前的基線）：
+
+    ```
+    procOffset        beforeDart=3891ms
+    Dart firstFrame   14651ms
+    nativeFirstFrame  14733ms   （與 Dart 差 82ms，無合成器問題）
+    ```
+
+    **release 診斷包實測（`--dart-define=BENCHMARK_LOGS=true`，TRT-AL00）**：
+
+    ```
+    procOffset        beforeDart=243ms
+    runApp            334ms
+    probe.zeroTimer   434ms      （debug 是 8209ms）
+    firstFrame       2075ms
+    nativeFirstFrame 2068ms
+    啟動 RSS          59MB       （debug 203MB）
+    ```
+
+    | 指標 | debug | release |
+    | --- | --- | --- |
+    | 進程啟動 → main() | 3891ms | 243ms |
+    | runApp → firstFrame | ~9100ms | 1741ms |
+    | **總白屏** | **14651ms** | **2075ms** |
+
+    ⇒ **「白屏十秒」是 debug 假象**：`kernel_blob.bin` 79.7MB 的 JIT 解析與
+    首幀期間的即時編譯佔了絕大部分。release 使用者實際看到約 2 秒。
+    release 剩餘的 1.4 秒（converter 629ms → firstFrame 2075ms，期間
+    `buildMax=0.0ms rasterMax=275ms`）是引擎首次 raster 冷啟動，Dart 側無解。
+    首幀後 `downloadManager took=2903ms`（CatalogCache 4.4MB 同步 jsonDecode）
+    會造成啟動後幾秒的互動卡幀（4.8–6.4s 窗口 buildMax 127–170ms），
+    這是下一個可優化點。
+
+    **2026-11-29 複測（經目解析挪進 worker isolate 之後）**：
+
+    ```
+    firstFrame        768ms   （2075 → 768）
+    probe.loop maxLag 141ms / 57ms   （1693 → 兩位數）
+    啟動窗口 frame     jank=2% buildMax=12.2ms   （原 jank=25% buildMax=126.8）
+    downloadManager took 2063ms（牆鐘，含等 worker；主 isolate 不再被佔）
+    fodict took        1394ms（同上，塌縮一半）
+    ```
+
+    白屏也順帶降了 1.3s：舊包 UI 線程被 jsonDecode 佔住時，首幀的
+    `FrameTiming` 回調要等 UI 線程空出來才能投递、raster 線程還要在 4×A53
+    上和它搶核；JSON 進 worker 後兩條路都順了（native 與 Dart 首幀時間
+    這次同步在 ~767ms）。
+
+    **教訓**：`took=` 是牆鐘，單核設備上把活挪到 worker 不一定讓牆鐘變短，
+    判據要看 `probe.loop maxLag` 與 `frame` 窗口——這正是埋它們的原因。
+
+    **剩餘已知項**（21:24 session 實測）：離線搜尋掃描期間
+    `frame jank=31–60% buildMax=203–408ms、rasterMax 小`——主 isolate 被
+    掃描發布的整頁重建佔住，屬於「搜索卡頓」條目，與啟動無關。
+
+  - `procOffset=0ms` 表示拿不到進程起點（`/proc/self/stat` 受限、或原生 channel
+    未就緒），此时 `ms` 只是 Dart 内相对时间，真实白屏还要加上引擎启动那段。
+- **關鍵字卡頓**：只看 `kind=frame` 的 `jank=`／`slow=`／`buildMax=`。
+  `buildMax` 很高表示主 isolate 被佔住（重建整頁結果卡），`rasterMax` 很高
+  才是繪製太重。配合 `at=` 與上面幾個 `search.*` 節點，就能判斷是「掃描發布
+  整頁重建」還是「展開某部經解析整卷」在卡。
+- 只有 `slow=0 jank=0%` 但使用者仍說卡，通常是 UI 之外的等待（網路／磁碟），
+  這時回頭看 `search.submit` 到 `search.online` 的 `dt=`。
+
+`perf.log` 不會自動出現在公有目錄，它併進 `xuefo_debug_log.txt` 的
+`===== perf.log（啟動耗時與卡頓幀）=====` 區塊（`.1` 前 400 行、本輪後 2000 行）。
+App 內「查看日誌（debug）」也會把 `perf.log` 放在最前面；「刪除日誌（debug）」
+會一併清掉。
+
+## 六、常見問題
 
 - **只有 `xuefo_debug_log.txt`、沒有 `xuefo_memory_log.txt`**：新版匯出一定
   會產生兩個檔案；缺檔表示安裝的還是拆分前的舊 APK，請重新安裝 debug 包。
 - **`xuefo_memory_log.txt` 裡只有「memory.log 不存在」**：這版 App 啟動後
   就會建立 `memory.log`；看到這行表示檔案根本不存在，通常是舊 APK 或日誌
   初始化失敗，請把檔案開頭的 `version` / `apkInstalledAt` 檔頭一起回報。
-- **找不到日誌**：確認安裝的是 debug APK；release 不建立 `files/logs/`。
+- **找不到日誌**：確認開關有開——debug 包一律開；release 包必須是用
+  `--dart-define=BENCHMARK_LOGS=true` 打的診斷包（見本文件開頭）。
+  正式 release 包裡日誌程式碼已被 AOT 移除，不建立 `files/logs/`。
+- **日誌檔只有 `run-as: Package ... is not debuggable` 一行**：那是**取回指令**
+  的錯誤被重定向進檔案，不是 App 寫的內容。release／診斷版 release 都不能用
+  `run-as`，改用方式 A：從公有 `Download/xuefo_logs/` pull（App 會自動匯出）。
+- **`xuefo_debug_log.txt` 裡沒有 `perf.log` 區塊**：`perf.log` 只從
+  `PerfLog.initialize()` 之後才落盤；若啟動極早期就被殺掉，`launch`／
+  `binding` 那幾列會留在記憶體緩衝裡而沒寫進檔案。
 - **重開 App 後上一輪不見**：`memory.log` 會輪替成 `memory.log.1`，匯出包含
   兩者；`app.log` 不會清除，只有超過 4 MB 才輪替。
 - **原生 OOM 沒有堆疊**：`native_crash.log` 通常為空，判斷依據是
@@ -599,7 +856,8 @@ publish` 與 `render sections`／`building dictionary section` 的行數會同�
   `content query` 可能看不到；改用 `/storage/emulated/900/...` 路徑，或
   在裝置上用檔案管理器把 `Download/xuefo_logs/` 複製出來。
 
-## 六、回報時要給什麼
+## 七、回報時要給什麼
 
-只需要 `xuefo_memory_log.txt`（簡潔時間線）。若問題與事件順序、網路錯誤或
-索引有關，再附 `xuefo_debug_log.txt`。兩者都只有幾十 KB 到幾百 KB。
+「啟動慢／滑不動」這類速度問題看 `xuefo_debug_log.txt` 末尾的 `perf.log`
+區塊；一般記憶體問題只需要 `xuefo_memory_log.txt`。若問題與事件順序、網路錯誤或
+索引有關，兩份都附。三者都只有幾十 KB 到幾百 KB。

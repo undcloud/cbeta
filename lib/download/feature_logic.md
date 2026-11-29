@@ -43,12 +43,23 @@
 
 ## 注意
 
+- **經目解析在背景 isolate 完成**（`catalog_cache.dart` 的
+  `_buildCatalogPayload`）：主 isolate 只做五份 JSON 的非同步位元組讀取，
+  `jsonDecode×5` + 兩棵目錄樹 + 年代/作譯者表 + `workOrder`/`allWorks` 全部
+  在 `compute` 的 worker 裡建好，透過 `_CatalogPayload`（純 @immutable 資料）
+  回傳一次。低端機實測這段同步工作在 ~2.5s，是啟動後互動卡頓的主因。
+  開關 `catalogSupportsIsolate()` 沿用 `parse_runner.dart` 約定：`flutter test`
+  （fake-async 推不动 isolate）與網頁退回主 isolate 內聯跑同一份函數；
+  `catalogIsolateOverride` 可強制走 worker 以驗證 payload 可傳送。
+  **注意回傳是一份深拷貝**：worker 內建的樹離開 worker，主 isolate 收到的是
+  副本；瞬时會多一份 ~4.4MB 結構的記憶體，幾百毫秒後 worker 回收。
 - `CatalogCache` 除了 work/title/creators/juans metadata，還會在載入經目時
   生成 **`workOrder`（work → CBETA 藏→部→經 名次）**：取 `category.json`
   目錄樹的葉子遍歷序（`T0001` = 0，`A`/`C`/`D`/`GA`/`N`/`B` 等藏外與新編在後，
   共 4899 條）。離線正文搜尋用它排作品，順序才與線上 API 一致；未收錄的
   work 不在表內（離線側落到末尾並退回字串序）。表約 480KB 常駐主 isolate，
-  不要傳進 worker isolate（每個 worker 都複製一份不划算）。細節見
+  **不要把它傳進離線掃描的 worker 池**（每個 worker 都複製一份不划算，與上面
+  「建樹用的臨時 worker」是兩回事）；細節見
   `lib/search/feature_logic.md`「作品的排序键」。
 - 面板销毁时经 `onDisposed` 重置单例标记，并在 `showDownloadStatusPanel`
   结束处写 `panel.close` 日志（与 `panel.open` 配对判断面板是否一直开着）；

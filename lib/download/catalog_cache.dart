@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -209,6 +210,159 @@ class _WorkMeta {
   int? juan;
 }
 
+/// 一份經目檔的兩個來源位元組（本地已下載覆蓋／安裝包 asset）。
+/// 在主 isolate 非同步讀好後一起送進 worker，由 [_decodeCatalogSource]
+/// 決定優先級與損壞回退。
+typedef _CatalogSource = ({Uint8List? local, Uint8List? asset});
+
+/// [_buildCatalogPayload] 的產出。全部欄位都是可跨 isolate 傳送的純資料
+/// （@immutable 節點樹＋Map/List/String），worker 回傳時整份深拷貝一次。
+class _CatalogPayload {
+  const _CatalogPayload({
+    required this.cbetaTree,
+    required this.origTree,
+    required this.allWorks,
+    required this.workFiles,
+    required this.creators,
+    required this.dynasties,
+    required this.workDepartments,
+    required this.workOrder,
+  });
+
+  final CatalogNode cbetaTree;
+  final CatalogNode origTree;
+  final Map<String, AllWorksEntry> allWorks;
+  final Map<String, String> workFiles;
+  final Map<String, CreatorEntry> creators;
+  final List<DynastyEntry> dynasties;
+  final Map<String, String> workDepartments;
+  final Map<String, int> workOrder;
+}
+
+/// 經目解析是否可以交給背景 isolate。
+///
+/// 沿用 `parse_runner.dart`/`offline_scan.dart` 的既有約定：`flutter test`
+/// 的 fake-async 綁定不會推進真實 isolate 的回覆（直接上 `compute` 時實測
+/// 掛 11 個 widget 測試），網頁版也沒必要；兩種情況都在主 isolate 直接跑
+/// 同一份 [_buildCatalogPayload]，行為完全一致。
+bool catalogSupportsIsolate() =>
+    catalogIsolateOverride ??
+    (!kIsWeb && !Platform.environment.containsKey('FLUTTER_TEST'));
+
+@visibleForTesting
+bool? catalogIsolateOverride;
+
+/// 優先本地已下載的版本，解碼失敗或為空時退回安裝包內的資產。
+///
+/// 「本地檔損壞」的判定依據是解碼結果，所以這個判定跟著解碼一起放進
+/// worker；主 isolate 的 `_readCatalogSource` 只負責把兩份位元組讀出來。
+List<Map<String, dynamic>> _decodeCatalogSource(_CatalogSource source) {
+  final local = source.local;
+  if (local != null) {
+    final list = _decodeCatalogBytes(local);
+    if (list != null && list.isNotEmpty) return list;
+  }
+  final asset = source.asset;
+  if (asset == null) return const [];
+  return _decodeCatalogBytes(asset) ?? const [];
+}
+
+/// 背景 isolate 入口：五份經目原始位元組 → 完整資料結構。
+///
+/// 頂層函式才能傳給 [compute]。內容就是原本 `CatalogCache._load()` 除位元組
+/// 讀取之外的全部同步邏輯（jsonDecode×5 → metas → 兩棵目錄樹 → 年代/作譯者
+/// 表 → 部類/名次/allWorks），語義不變；只是產出改為可傳送的
+/// [_CatalogPayload]。`_WorkMeta` 是可變類別但只在本函式內存活，不會離開
+/// worker。builder 群都已是 static，可直接以 `CatalogCache._xxx` 呼叫。
+_CatalogPayload _buildCatalogPayload(List<_CatalogSource> sources) {
+  final raws = [for (final source in sources) _decodeCatalogSource(source)];
+  final categoryRaw = raws[0];
+  final volumeRaw = raws[1];
+  final creatorsRaw = raws[2];
+  final dynastiesRaw = raws[3];
+  final workFilesRaw = raws[4];
+
+  final workFiles = <String, String>{
+    if (workFilesRaw.isNotEmpty)
+      for (final entry in workFilesRaw.first.entries)
+        if (entry.value is String) entry.key: entry.value as String,
+  };
+
+  final metas = <String, _WorkMeta>{};
+  CatalogCache._collectWorkMeta(categoryRaw, metas);
+  CatalogCache._collectWorkMeta(volumeRaw, metas);
+  CatalogCache._collectWorkMeta(creatorsRaw, metas);
+  CatalogCache._collectWorkMeta(dynastiesRaw, metas);
+
+  final cbetaTree = CatalogCache._buildScopeTree(
+    categoryRaw,
+    rootQuery: 'CBETA',
+    metas: metas,
+  );
+  final origTree = CatalogCache._buildScopeTree(
+    volumeRaw,
+    rootQuery: 'orig',
+    metas: metas,
+  );
+  final dynasties = CatalogCache._buildDynasties(dynastiesRaw, metas);
+  final creators = CatalogCache._buildCreators(creatorsRaw, metas);
+
+  final workDepartments = <String, String>{};
+  for (final department in cbetaTree.children) {
+    final label = department.label;
+    for (final work in department.collectWorkIds()) {
+      workDepartments.putIfAbsent(work, () => label);
+    }
+  }
+
+  // CBETA 藏→部→經 的 canonical 順序：整棵 category.json 目錄樹的葉子
+  // 遍歷序（T 開頭 → X → 其他藏）。離線正文結果用它排序，才會和線上
+  // API（服務端已按此順序返回）一致；見 OfflineScanSession.workOrder。
+  final workOrder = <String, int>{};
+  var rank = 0;
+  for (final work in cbetaTree.collectWorkIds()) {
+    workOrder.putIfAbsent(work, () => rank++);
+  }
+
+  final allWorks = {
+    for (final meta in metas.values)
+      meta.work: AllWorksEntry(
+        work: meta.work,
+        title: meta.title,
+        juans: CatalogCache._juanList(meta.juan),
+        creators: meta.creators,
+        category: workDepartments[meta.work] ?? '',
+        file: workFiles[meta.work] ?? '',
+      ),
+  };
+
+  return _CatalogPayload(
+    cbetaTree: cbetaTree,
+    origTree: origTree,
+    allWorks: allWorks,
+    workFiles: workFiles,
+    creators: creators,
+    dynasties: dynasties,
+    workDepartments: workDepartments,
+    workOrder: workOrder,
+  );
+}
+
+/// 解碼一份經目 JSON，回傳統一後的根清單。
+/// 頂層函式才能傳給 [compute]；回傳 null 表示格式不對或解析失敗。
+List<Map<String, dynamic>>? _decodeCatalogBytes(Uint8List bytes) {
+  try {
+    final decoded = jsonDecode(utf8.decode(bytes));
+    if (decoded is Map<String, dynamic>) return [decoded];
+    if (decoded is List) {
+      return decoded.whereType<Map<String, dynamic>>().toList();
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 class CatalogCache extends ChangeNotifier {
   CatalogCache._();
 
@@ -264,63 +418,29 @@ class CatalogCache extends ChangeNotifier {
   }
 
   Future<void> _load() async {
-    final categoryRaw = await _loadCatalogJson('category.json');
-    final volumeRaw = await _loadCatalogJson('vol.json');
-    final creatorsRaw = await _loadCatalogJson(
-      'creators-by-strokes-with-works.json',
-    );
-    final dynastiesRaw = await _loadCatalogJson('dynasty-works.json');
-    final workFilesRaw = await _loadCatalogJson('work_files.json');
-    _workFiles = {
-      if (workFilesRaw.isNotEmpty)
-        for (final entry in workFilesRaw.first.entries)
-          if (entry.value is String) entry.key: entry.value as String,
-    };
-
-    final metas = <String, _WorkMeta>{};
-    _collectWorkMeta(categoryRaw, metas);
-    _collectWorkMeta(volumeRaw, metas);
-    _collectWorkMeta(creatorsRaw, metas);
-    _collectWorkMeta(dynastiesRaw, metas);
-
-    _cbetaTree = _buildScopeTree(categoryRaw, rootQuery: 'CBETA', metas: metas);
-    _origTree = _buildScopeTree(volumeRaw, rootQuery: 'orig', metas: metas);
-    _dynasties = _buildDynasties(dynastiesRaw, metas);
-    _creators = _buildCreators(creatorsRaw, metas);
-
-    _workDepartments = {};
-    final cbeta = _cbetaTree;
-    if (cbeta != null) {
-      for (final department in cbeta.children) {
-        final label = department.label;
-        for (final work in department.collectWorkIds()) {
-          _workDepartments.putIfAbsent(work, () => label);
-        }
-      }
-    }
-
-    // CBETA 藏→部→經 的 canonical 顺序：整棵 `category.json` 目錄樹的葉子
-    // 遍历顺序（T 开头 → X → 其他藏）。离線正文結果用它排序，才會和線上
-    // API（服務端已按此順序返回）一致；見 `OfflineScanSession.workOrder`。
-    _workOrder = {};
-    if (cbeta != null) {
-      var rank = 0;
-      for (final work in cbeta.collectWorkIds()) {
-        _workOrder.putIfAbsent(work, () => rank++);
-      }
-    }
-
-    _allWorks = {
-      for (final meta in metas.values)
-        meta.work: AllWorksEntry(
-          work: meta.work,
-          title: meta.title,
-          juans: _juanList(meta.juan),
-          creators: meta.creators,
-          category: _workDepartments[meta.work] ?? '',
-          file: _workFiles[meta.work] ?? '',
-        ),
-    };
+    // 主 isolate 只做非同步的位元組讀取（asset／磁碟讀不佔 UI 執行緒），
+    // jsonDecode ×5 與整棵目錄樹的建構交給背景 isolate——低端機實測這段
+    // 同步工作 ~2.5s，是啟動後互動卡頓的主要來源（perf.log 的
+    // `downloadManager took=2903ms` 与 4.8–6.4s 窗口的 buildMax 127–170ms）。
+    // 測試／網頁環境退回主 isolate 內聯跑同一份 [_buildCatalogPayload]。
+    final sources = await Future.wait([
+      _readCatalogSource('category.json'),
+      _readCatalogSource('vol.json'),
+      _readCatalogSource('creators-by-strokes-with-works.json'),
+      _readCatalogSource('dynasty-works.json'),
+      _readCatalogSource('work_files.json'),
+    ]);
+    final payload = catalogSupportsIsolate()
+        ? await compute(_buildCatalogPayload, sources)
+        : _buildCatalogPayload(sources);
+    _cbetaTree = payload.cbetaTree;
+    _origTree = payload.origTree;
+    _allWorks = payload.allWorks;
+    _workFiles = payload.workFiles;
+    _creators = payload.creators;
+    _dynasties = payload.dynasties;
+    _workDepartments = payload.workDepartments;
+    _workOrder = payload.workOrder;
     _loaded = true;
     _loading = null;
   }
@@ -423,41 +543,27 @@ class CatalogCache extends ChangeNotifier {
     return items;
   }
 
-  Future<List<Map<String, dynamic>>> _loadCatalogJson(String fileName) async {
+  /// 讀一份經目檔的兩個來源位元組（本地覆蓋＋安裝包 asset），解碼與優先級
+  /// 判定由 worker 端的 [_decodeCatalogSource] 完成。
+  ///
+  /// 本地檔讀失敗視同不存在（下載檔損壞時退回安裝包，不讓整個側邊欄無法
+  /// 使用）；asset 讀失敗則直接抛出，和舊版 `_loadAssetJsonArray` 的語義
+  /// 一致（讓 `load()` 失敗可被呼叫端感知，下次重試）。
+  Future<_CatalogSource> _readCatalogSource(String fileName) async {
+    Uint8List? local;
     final loader = localFileLoader;
     if (loader != null) {
       try {
-        final local = await loader(fileName);
-        if (local != null) {
-          final decoded = jsonDecode(utf8.decode(local));
-          final list = _normalizeJsonRoot(decoded);
-          if (list != null && list.isNotEmpty) return list;
-        }
+        local = await loader(fileName);
       } catch (_) {
-        // 下載檔損壞時退回安裝包內的經目，避免整個側邊欄無法使用。
+        local = null;
       }
     }
-    return _loadAssetJsonArray('assets/cbeta_catalog/$fileName');
-  }
-
-  static Future<List<Map<String, dynamic>>> _loadAssetJsonArray(
-    String path,
-  ) async {
-    final data = await rootBundle.load(path);
-    final decoded = jsonDecode(
-      utf8.decode(
-        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-      ),
+    final data = await rootBundle.load('assets/cbeta_catalog/$fileName');
+    return (
+      local: local,
+      asset: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
     );
-    return _normalizeJsonRoot(decoded) ?? const [];
-  }
-
-  static List<Map<String, dynamic>>? _normalizeJsonRoot(Object? decoded) {
-    if (decoded is Map<String, dynamic>) return [decoded];
-    if (decoded is List) {
-      return decoded.whereType<Map<String, dynamic>>().toList();
-    }
-    return null;
   }
 
   static String _titleOf(Map<String, dynamic> node) =>
@@ -548,7 +654,7 @@ class CatalogCache extends ChangeNotifier {
     return title.startsWith(meta.work) ? title : '${meta.work} $title';
   }
 
-  CatalogNode _buildScopeTree(
+  static CatalogNode _buildScopeTree(
     List<Map<String, dynamic>> roots, {
     required String rootQuery,
     required Map<String, _WorkMeta> metas,
@@ -557,21 +663,43 @@ class CatalogCache extends ChangeNotifier {
     return _buildScopeNode(root, query: rootQuery, metas: metas);
   }
 
-  CatalogNode _buildScopeNode(
+  static CatalogNode _buildScopeNode(
+    Map<String, dynamic> raw, {
+    required String query,
+    required Map<String, _WorkMeta> metas,
+  }) => _buildScopeNodeCounted(raw, query: query, metas: metas).node;
+
+  /// 由下往上一次算出子樹的經文數（**跨層去重**）。
+  ///
+  /// 舊寫法在每個節點都呼叫 `child.collectWorkIds()` 重建整個 Set，等於每個
+  /// 節點都把整棵子樹再走一遍（深度 4–5 層就是 4–5 倍走訪，加上大量短命的
+  /// Set 與 `sync*` 生成器）。這裡改成後序：子節點回傳自己的 work 集合，父
+  /// 節點只做一次聯集，每個節點只走一次。
+  ///
+  /// 注意**不能**改成「數量相加」：同一部經會出現在不同部類／冊別下
+  /// （實測 vol.json 5949 筆葉子只有 4899 部不重複），`totalWorks` 的語義是
+  /// 「子樹中不重複的經文數」，所以必須保留去重。
+  static ({CatalogNode node, Set<String> workIds}) _buildScopeNodeCounted(
     Map<String, dynamic> raw, {
     required String query,
     required Map<String, _WorkMeta> metas,
   }) {
     final children = <CatalogNode>[];
     final works = <CatalogWork>[];
+    final workIds = <String>{};
     final rawChildren = _childrenOf(raw);
     for (var index = 0; index < rawChildren.length; index++) {
       final child = rawChildren[index];
       final childChildren = _childrenOf(child);
       if (childChildren.isNotEmpty) {
-        children.add(
-          _buildScopeNode(child, query: '$query/$index', metas: metas),
+        final built = _buildScopeNodeCounted(
+          child,
+          query: '$query/$index',
+          metas: metas,
         );
+        children.add(built.node);
+        // 子樹已經去重過，這裡只需再和同層其他子樹聯集。
+        workIds.addAll(built.workIds);
         continue;
       }
       final key = _keyOf(child);
@@ -587,22 +715,22 @@ class CatalogCache extends ChangeNotifier {
           juanStart: 1,
         ),
       );
+      workIds.add(key);
     }
 
-    final workIds = <String>{
-      for (final work in works) work.work,
-      for (final child in children) ...child.collectWorkIds(),
-    };
-    return CatalogNode(
-      label: _titleOf(raw),
-      query: query,
-      children: children,
-      works: works,
-      totalWorks: workIds.length,
+    return (
+      node: CatalogNode(
+        label: _titleOf(raw),
+        query: query,
+        children: children,
+        works: works,
+        totalWorks: workIds.length,
+      ),
+      workIds: workIds,
     );
   }
 
-  List<DynastyEntry> _buildDynasties(
+  static List<DynastyEntry> _buildDynasties(
     List<Map<String, dynamic>> roots,
     Map<String, _WorkMeta> metas,
   ) {
@@ -650,7 +778,7 @@ class CatalogCache extends ChangeNotifier {
     return entries;
   }
 
-  Map<String, CreatorEntry> _buildCreators(
+  static Map<String, CreatorEntry> _buildCreators(
     List<Map<String, dynamic>> roots,
     Map<String, _WorkMeta> metas,
   ) {
