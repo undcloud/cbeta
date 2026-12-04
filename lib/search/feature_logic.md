@@ -867,7 +867,7 @@ return scriptureDisplaySettings.showSimplifiedText
 
 - 首頁 AppBar 的雲朵按鈕切換 `offlineMode`（持久化 key `search_offline_only`，`lib/search/offline_preference.dart`）：這不是只影響搜尋的開關，而是整個 App 的取源模式，首頁搜尋與閱讀器（含最近閱讀、書籤）一起切換；
 - **聯網模式**：正文搜尋只請求 CBETA，**不再先跑本地掃描**；連線階段用 `createCbetaHttpClient()` 建立 `connectionTimeout = 5 秒` 的 client（`lib/common/cbeta_http_client.dart`），5 秒連不上就顯示連線失敗卡——本地有經卷時提供「改用離線搜尋／重試」，一卷都沒有時引導下載，**不會自動改掃本地**。這裡卡的是 TCP／TLS 建立，不是回應：常用字伺服端算十幾秒仍屬正常。連線成功但超過 5 秒還沒回來時，只顯示「伺服器較慢」提示，請求繼續跑到 45 秒上限；
-- **離線模式**：搜尋完全不發請求，只掃本地段索引；一卷都沒有時顯示「前往下載／切換到聯網」引導。閱讀器在離線模式只讀本地已下載的卷，沒有就顯示同樣的引導，不會退回去請求伺服器；
+- **離線模式**：搜尋完全不發請求，只掃本地段索引；一卷都沒有時顯示「前往下載／切換到聯網」引導。閱讀器在離線模式只讀本地已下載的卷，沒有就顯示同樣的引導，不會退回去請求伺服器；引導裡的「前往下載」開啟選擇佛經頁並自動進入下載流程（`showWorkPicker(..., autoStartDownloadFlow: true)`，先彈「選擇下載方式」，選 CBETA 按部即進入原本的勾選下載模式），而不是「下載管理」進度面板；
 - 模式切換的當下若已有 `submittedQuery`，首頁會立刻用新模式重跑一次；閱讀器也會清掉 `juanCache`、按新模式重新取卷。重跑會延到閱讀器轉場結束後才做，避免在背景重建整頁；
 - 全文快取以模式為 key（`online:<q>`／`offline:<q>`），切模式後不會拿另一邊的結果頂替；
 - 下載管理面板底部有除錯用的「清除索引／重建索引」按鈕（`searchIndexDebugEntriesVisible`，非 const 開關）：清除只刪 `cbeta_sidx/` 的段檔與舊 `.sidx`，不動 `.json`；重建是逐卷增量（戳記相符的卷會跳過），可以用來量測「索引到底省下多少時間」而不用重下兩萬多卷；入口穩定後把這個旗標改成 `false` 即隱藏。

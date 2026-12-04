@@ -39,6 +39,7 @@ Future<ScripturePassage?> showWorkPicker(
   int initialTab = 0,
   bool autoOpenDictionarySelection = false,
   String? initialDictionaryQuery,
+  bool autoStartDownloadFlow = false,
 }) async {
   // 左側選經欄首次展開要解析經目 JSON、暖詞典索引，落定樣本放在 1.5 秒後；
   // 關閉後再取一次，看列表 widget 釋放後水位回不回來。
@@ -67,6 +68,7 @@ Future<ScripturePassage?> showWorkPicker(
                 initialTab: initialTab,
                 autoOpenDictionarySelection: autoOpenDictionarySelection,
                 initialDictionaryQuery: initialDictionaryQuery,
+                autoStartDownloadFlow: autoStartDownloadFlow,
               ),
             ),
           ),
@@ -91,10 +93,16 @@ class WorkPickerPage extends StatefulWidget {
     this.initialTab = 0,
     this.autoOpenDictionarySelection = false,
     this.initialDictionaryQuery,
+    this.autoStartDownloadFlow = false,
   });
   final int initialTab;
   final bool autoOpenDictionarySelection;
   final String? initialDictionaryQuery;
+
+  /// 開啟時直接進入「選擇下載方式」→ CBETA 按部的勾選流程，
+  /// 讓搜尋／閱讀頁的「前往下載」落到實際可選卷下載的畫面，
+  /// 而不是下載進度面板。
+  final bool autoStartDownloadFlow;
   @override
   State<WorkPickerPage> createState() => _WorkPickerPageState();
 }
@@ -224,6 +232,12 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     if (widget.autoOpenDictionarySelection) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _openFodictDownloadPanel();
+      });
+    }
+    if (widget.autoStartDownloadFlow) {
+      // 等首幀就緒再彈「選擇下載方式」，避免對話框蓋在还没畫出的列表上。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_toggleDownloadMode());
       });
     }
   }
@@ -1708,8 +1722,9 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     } else {
       mirrorDescription =
           '$release · ${formatMirrorBytes(probe.size)}\n'
-          '從鏡像站一次取得全部佛典（約 4,900 部、22,000 卷），'
-          '不受本次選擇數量影響。';
+          '從鏡像站一次取得全部佛典（約 4,900 部），'
+          '最快約半小時即可完成；'
+          '同一時段下載的人數有限，可能需要排隊等待。';
     }
 
     return showDialog<_DownloadChoice>(
@@ -1726,13 +1741,7 @@ class _WorkPickerPageState extends State<WorkPickerPage>
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 4),
-              Text(
-                displayText(
-                  '進入勾選模式，按以前的流程只下載你勾選的部與卷，'
-                  '由 CBETA 官方站逐部取得。',
-                  dialogContext,
-                ),
-              ),
+              Text(displayText('進入勾選模式，由 CBETA 官方站逐部取得。', dialogContext)),
               const SizedBox(height: 16),
               Text(
                 displayText('一鍵下載全部', dialogContext),

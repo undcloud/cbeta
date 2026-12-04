@@ -43,6 +43,10 @@
     「改用离线阅读」（本地有副本时）或「前往下载」；
   - **离线**只读本地已下载的卷，缺卷抛 `OfflineVolumeUnavailable`，面板提供
     「前往下载」／「切换到联网」；
+  - 「前往下载」走 `showWorkPicker(context, autoStartDownloadFlow: true)`：开启
+    「选择佛经」页并自动进入下载流程（先弹「选择下载方式」，CBETA 按部
+    则进入勾选模式），**不是**打开「下载管理」进度面板（后者只由标题栏的
+    `DownloadInfoButton` 与信息入口开启）；
   - `juanCache` 只保留当前一卷（`_juanCacheLimit = 1`）：换卷后旧卷立即从快取移除，
     回看上一卷会重新读档解析，用这一点重解析时间换最低的常驻内存。已翻走的卷
     若在解析完成前被替换，结果仍交还给即将卸载的 FutureBuilder，但会从快取移除；

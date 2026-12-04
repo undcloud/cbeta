@@ -17,7 +17,6 @@ import '../search/history.dart';
 import '../search/offline_preference.dart';
 import '../search/search_input.dart';
 import '../settings/display_settings.dart';
-import '../download/download_status_ui.dart';
 import 'reader_citations.dart';
 import 'reader_layout.dart';
 import 'reader_store.dart';
@@ -1285,8 +1284,10 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     });
   }
 
+  /// 「前往下載」跳到選擇佛經頁的下載流程（選方式 → CBETA 按部勾選），
+  /// 不是下載進度面板：缺卷時先要能選卷下載。
   void _openDownloads() {
-    unawaited(showDownloadStatusPanel(context));
+    unawaited(showWorkPicker(context, autoStartDownloadFlow: true));
   }
 
   Widget _buildLoadError(Object? error) {

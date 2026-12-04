@@ -21,7 +21,6 @@ import '../common/app_log.dart';
 import '../common/cbeta_http_client.dart';
 import '../common/perf_log.dart';
 import '../download/catalog_cache.dart';
-import '../download/download_status_ui.dart';
 import '../settings/display_settings.dart';
 import '../feedback/feedback_dialog.dart';
 import '../ai/ai_search_page.dart';
@@ -2578,8 +2577,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     );
   }
 
+  /// 「前往下載」開啟選擇佛經頁並直接進入下載流程（選方式 → CBETA 按部勾選），
+  /// 而不是下載進度面板 —— 這裡的場景是本地根本沒有經卷，先要能選要下載什麼。
   void _openDownloads() {
-    unawaited(showDownloadStatusPanel(context));
+    unawaited(showWorkPicker(context, autoStartDownloadFlow: true));
   }
 
   Widget _buildResultSection(
