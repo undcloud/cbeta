@@ -23,9 +23,10 @@ import '../widgets/display_text.dart';
 
 /// 搜尋索引（`.sidx`）的除錯入口：清除與重建，不需要重新下載經文。
 ///
-/// 索引是經文的派生物，這顆按鈕只驗得出「索引到底省下多少時間」這件事；
-/// 驗完把這裡改成 `false` 就隱藏入口，其他程式碼不動。
-bool searchIndexDebugEntriesVisible = true;
+/// 索引是經文的派生物，這顆按鈕只驗得出「索引到底省下多少時間」這件事。
+/// 只在診斷模式（debug 或 `--dart-define=BENCHMARK_LOGS=true` 的 release）
+/// 顯示，正式 release 包一律隱藏；開關直接沿用 `PerfDiagnostics.enabled`。
+const bool searchIndexDebugEntriesVisible = PerfDiagnostics.enabled;
 
 Future<void> showOfflineDataManager(BuildContext context) {
   Navigator.of(context).pop();

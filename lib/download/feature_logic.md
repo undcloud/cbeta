@@ -22,8 +22,9 @@
 - 下载任务失败时显示失败作品编号，便于区分 CBETA 数据服务未提供的作品。
 - 面板底部（非网页版）有「搜尋索引（除錯）」：清除索引只删派生档
   `cbeta_sidx/`（经卷 `.json` 不动），重建是逐卷增量重建，用来量测索引
-  效果而不必重新下载经文；由 `searchIndexDebugEntriesVisible` 控制显隐，
-  调试结束后改成 `false` 即隐藏。
+  效果而不必重新下载经文；`searchIndexDebugEntriesVisible` 现为 const，
+  取 `PerfDiagnostics.enabled`——debug 包与带 `--dart-define=BENCHMARK_LOGS=true`
+  的诊断 release 才显示，正式 release 包一律隐藏。
 - debug（Android）面板还会显示「從本機 ZIP 匯入」「匯出日誌」「查看日誌」「存到 Download」和日志路径：
   前者跳过镜像下载直接解压本地全量 ZIP；「匯出日誌」分享 `common/app_log.dart`
   写出的 `app.log`（含轮替档 `app.log.1` 与 `native_crash.log`）；
