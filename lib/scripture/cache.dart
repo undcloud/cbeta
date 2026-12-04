@@ -79,6 +79,14 @@ class ScriptureVolumeStore {
   List<ScriptureVolumeRef>? _refsCache;
   int? _refsGeneration;
 
+  /// 正在進行的目錄掃描：搜尋開始時 `_hasLocalVolumes()` 與掃描會話的
+  /// `prepare()` 緊接著各呼叫一次 `listRefs()`，冷目錄（兩萬多檔實測 ~2s）
+  /// 不合併的話這段等待直接翻倍。第二個呼叫者共用同一個 future；
+  /// 掃描期間即使世代推進也不另起一輪目錄掃描（用戶決定：宁可清單
+  /// 短時間內偏舊，也不要並行多掃一遍；剛下載完就搜尋的邊緣情形，
+  /// 由用戶再搜一次刷新）。
+  Future<List<ScriptureVolumeRef>>? _refsInFlight;
+
   String _validateKey(String work, String juan) {
     if (!_workPattern.hasMatch(work) || !_juanPattern.hasMatch(juan)) {
       throw FormatException('無效的經卷識別碼：$work 卷 $juan');
@@ -151,6 +159,34 @@ class ScriptureVolumeStore {
     final generation = await readVolumesGeneration(directory);
     final cached = _refsCache;
     if (cached != null && _refsGeneration == generation) return cached;
+    final inFlight = _refsInFlight;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final future = _scanRefs(directory, generation);
+    _refsInFlight = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_refsInFlight, future)) _refsInFlight = null;
+    }
+  }
+
+  Future<List<ScriptureVolumeRef>> _scanRefs(
+    Directory directory,
+    int generation,
+  ) async {
+    // 先試持久化清單：兩萬多檔的目錄掃描在低端機要 ~4s，而經卷只在
+    // 下載／匯入時才變動，世代沒動就沒有必要重掃。清單檔頭記著建它時
+    // 的世代，對不上（或損壞）才退回掃目錄，掃完補寫一份。
+    // 任何繞過 `write()` 的建檔（鏡像匯入）都會推進世代，舊清單自動失效，
+    // 不會漏卷。
+    final persisted = await _loadPersistedRefs(directory, generation);
+    if (persisted != null) {
+      _refsCache = persisted;
+      _refsGeneration = generation;
+      return persisted;
+    }
     final refs = <ScriptureVolumeRef>[];
     await for (final entity in directory.list()) {
       if (entity is! File || !entity.path.endsWith('.json')) continue;
@@ -164,7 +200,88 @@ class ScriptureVolumeStore {
     }
     _refsCache = refs;
     _refsGeneration = generation;
+    await _persistRefs(directory, generation, refs);
+    // `write()` 是先推進世代、再落盤經卷檔的：若掃目錄期間剛好卡在這個
+    // 空檔（世代已前進、檔案還沒出現），清單會少這一卷卻標著新世代。
+    // 補一次檢查：寫完清單後世代動過就刪掉它，下次重掃目錄。
+    // （極窄的殘餘窗口——bump 正好早於掃描讀世代、寫檔又晚於目錄走訪——
+    // 留給下一次寫入自動失效，用戶已拍板這種邊緣情形不必多掃目錄。）
+    final after = await readVolumesGeneration(directory);
+    if (after != generation) {
+      try {
+        await File(
+          '${directory.path}${Platform.pathSeparator}$_refsManifestName',
+        ).delete();
+      } catch (_) {}
+    }
     return refs;
+  }
+
+  static const _refsManifestName = '.refs_manifest';
+
+  /// 讀取持久化清單；世代不符、檔不存在或格式損壞回傳 null（呼叫端重掃目錄）。
+  Future<List<ScriptureVolumeRef>?> _loadPersistedRefs(
+    Directory directory,
+    int generation,
+  ) async {
+    try {
+      final file = File(
+        '${directory.path}${Platform.pathSeparator}$_refsManifestName',
+      );
+      if (!await file.exists()) return null;
+      final text = await file.readAsString();
+      final newline = text.indexOf('\n');
+      if (newline < 0) return null;
+      if (int.tryParse(text.substring(0, newline).trim()) != generation) {
+        return null;
+      }
+      final refs = <ScriptureVolumeRef>[];
+      for (final line in const LineSplitter().convert(
+        text.substring(newline + 1),
+      )) {
+        if (line.isEmpty) continue;
+        final ref = _refFromKey(line);
+        if (ref == null) return null;
+        refs.add(
+          ScriptureVolumeRef(
+            work: ref.work,
+            juan: ref.juan,
+            path: '${directory.path}${Platform.pathSeparator}$line.json',
+          ),
+        );
+      }
+      return refs;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 把清單寫回磁碟（暫存檔＋改名，避免半截檔）。失敗只影響下次要不要
+  /// 重掃目錄，不影響正確性，吞掉。
+  Future<void> _persistRefs(
+    Directory directory,
+    int generation,
+    List<ScriptureVolumeRef> refs,
+  ) async {
+    try {
+      final buffer = StringBuffer('$generation\n');
+      for (final ref in refs) {
+        buffer
+          ..write(ref.work)
+          ..write('-')
+          ..write(ref.juan)
+          ..write('\n');
+      }
+      final temp = File(
+        '${directory.path}${Platform.pathSeparator}$_refsManifestName.tmp',
+      );
+      await temp.writeAsString(buffer.toString(), flush: true);
+      await temp.rename(
+        '${directory.path}${Platform.pathSeparator}$_refsManifestName',
+      );
+    } catch (_) {
+      // 寫不進去就當沒有快取，下次照舊掃目錄。
+    }
   }
 
   Future<CachedScriptureVolume?> readRef(ScriptureVolumeRef ref) async {
@@ -287,6 +404,13 @@ class ScriptureVolumeStore {
         await entity.delete();
       }
     }
+    // 清單檔不付 .json 結尾，上面不會碰到它；世代已推進，舊清單本来
+    // 就不會被讀到（`_loadPersistedRefs` 的世代比對），這裡只是不留垃圾。
+    try {
+      await File(
+        '${directory.path}${Platform.pathSeparator}$_refsManifestName',
+      ).delete();
+    } catch (_) {}
     await scriptureIndexStore.clearAll();
   }
 }

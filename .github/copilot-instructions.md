@@ -2,6 +2,10 @@
 
 完整說明見根目錄 `AGENTS.md`。重點：
 
+- **未經使用者明確允許，不得 `git commit` / `git push` / 改寫歷史。** 改完只把變更
+  留在工作區，回報內容並等待指示。
+- **不要新增或調整測試**（「Add/Adjust test」一律跳過），除非使用者明確要求；
+  改完只做靜態驗證（`dart analyze`）。
 - Flutter 專案，入口 `lib/main.dart`；經文模型/解析在 `lib/scripture/`，設定在 `lib/settings/`，搜尋在 `lib/search/`，AI 在 `lib/ai/`。
 - 先用 grep 定位再讀取行號範圍，不要整份讀 `lib/main.dart`。
 - 不要讀 `build/`、`.dart_tool/`、`assets/hanzi_*.json`、`assets/phrases_*.json`。

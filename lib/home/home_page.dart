@@ -89,6 +89,21 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   List<ScriptureSearchResult> _groupedResultsSource = const [];
   String? _groupedResultsSignature;
 
+  /// 正文分組卡片的 widget 快取：掃描 publish 只重建「結果物件變了」的組，
+  /// 其餘復用同一 widget 實例（`updateChild` 對相同實例短路，state.build
+  /// 整個跳過）。key 涵蓋所有會改變卡片外觀的狀態（見
+  /// `_buildKeywordContentSlivers`）。
+  ///
+  /// **以作品鍵索引，不是以位置索引**：掃描把每塊按段分給多個 worker，回
+  /// 來的順序不是 canonical 序，`_insertOrderedWork` 因此會往有序表**中間**插
+  /// 新作品，把後面每一組的位置往後挪一位。若按位置比對，插入點之後的
+  /// 卡片全部判為「變了」而重建——放行 170 組時實測單幀 build 1637ms
+  /// （2026-12-04 perf.log `at=search.scroll`）。按 workKey 比對則只重建
+  /// 新增與內容變化的那幾組。值直接存 `WorkStickyHeader`（它的 result /
+  /// isExpanded / expandedJuan 都是公開欄位，足以判斷要不要重建）。
+  Map<String, WorkStickyHeader> _keywordGroupCacheByWork = {};
+  String? _keywordGroupCacheKey;
+
   /// 離線結果快照降頻寫入：只在掃完或距上次 ≥2 秒時 remember。
   DateTime? _lastOfflineSnapshotAt;
 
@@ -115,10 +130,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   int catalogVisibleCount = 1;
   int dictionaryVisibleCount = 1;
 
-  /// 離線連續掃描動輒累積數百卷,正文分區一次只渲染這麼多部作品,
+  /// 離線連續掃描動輒累積數百卷,正文分區首屏只渲染這麼多部作品
+  /// （低端機實測 20 組首建一幀 394–540ms，10 組約減半；剩餘靠捲動放行），
   /// 全部建立成 Card 會讓路由轉場的每一幀都重畫整串卡片;
   /// 捲動到底會自動再放行一頁,「載入更多結果」只在線上分批時出現。
-  int keywordVisibleGroups = resultSectionPageSize;
+  int keywordVisibleGroups = initialKeywordVisibleGroups;
+
+  /// 首屏放行的正文分組數；後續每頁仍按 `resultSectionPageSize`（20）放行。
+  static const int initialKeywordVisibleGroups = 10;
   int _keywordTotalGroups = 0;
 
   /// 正文搜尋結果中當前展開的 work key，用於實現互斥展開。
@@ -153,20 +172,50 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   /// 索引版本落後時，離線全文搜尋不掃舊索引，改顯示更新進度並等待完成。
   bool waitingForIndexUpdate = false;
 
-  /// 連續掃描每一塊都會更新進度;先把這些更新合併,最多每 300 毫秒才寫回
-  /// state,否則掃描期間會不斷重建整個結果頁。
-  static const Duration _offlinePublishInterval = Duration(milliseconds: 300);
+  /// 連續掃描每一塊都會更新進度;先把這些更新合併,最多每 500 毫秒才寫回
+  /// state,否則掃描期間會不斷重建整個結果頁。低端機實測（2026-11-29 兩輪
+  /// 複測）：300ms + 摺疊卡免算 + 卡片實例快取後，掃描中單次發布約 40ms，
+  /// 疊在滑動幀上也可接受；用基礎降頻取代「滑動中暂缓發布」。
+  static const Duration _offlinePublishInterval = Duration(milliseconds: 500);
   Timer? _offlinePublishTimer;
   OfflineScanProgress? _pendingOfflineProgress;
   DateTime? _lastOfflinePublishAt;
 
   /// 掃描中途的進度只通知正文結果分區重建。
   ///
-  /// 每 300ms 一次的全頁 setState 會連帶重建經目與字典兩個靜止分區
+  /// 掃描期間的全頁 setState 會連帶重建經目與字典兩個靜止分區
   /// （約 130 張卡、每張都要重排一次 Text），還要把整份 results 走一遍
   /// 簽名；把會變的那一段單獨掛在這個 notifier 上，外觀不變，
   /// 但少做那份白工（實驗 7：掃描期間 heap 穩定 190–250MB）。
+  ///
+  /// 卡片本身另按 workKey 復用實例（`_keywordGroupCacheByWork`），所以
+  /// 每 500ms 發布一次也只重建新增／變化的幾組，不必再拆進度流。
   final ValueNotifier<int> _offlineResultsTick = ValueNotifier<int>(0);
+
+  /// 卡片分帧泵：`keywordVisibleGroups` 是用户/捲动要求的**目标**组数，
+  /// `_keywordBuiltGroups` 是当前实际 build 出去的组数；差距由 post-frame
+  /// 回调每帧补 `_keywordPumpStep` 组。低端机实测一次建 10–20 张新卡单帧就
+  /// 要 165–332ms（2026-12-04 日志：首屏 `at=search.firstResult` 与连续
+  /// 捲动的 `search.more`），拆成每帧 2 张后单帧 ~50ms；已建卡片由 workKey
+  /// 缓存复用，泵帧不重画旧卡，进度数字照旧每 500ms 刷新。
+  ///
+  /// 步长固定 2（用户定案）：快速甩动追不上时会有粘滞感，但换来滑动帧
+  /// 不被大建卡顶爆；高端机可考虑加大步长（见 feature_logic 的讨论）。
+  int _keywordBuiltGroups = 0;
+  bool _keywordPumpScheduled = false;
+  static const int _keywordPumpStep = 2;
+
+  /// 排一次下一帧的补建；重复调用不会叠多个回调。
+  void _scheduleKeywordPump() {
+    if (_keywordPumpScheduled) return;
+    _keywordPumpScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _keywordPumpScheduled = false;
+      if (!mounted) return;
+      _keywordBuiltGroups += _keywordPumpStep;
+      _offlineResultsTick.value++;
+    });
+  }
 
   /// 聯網模式連不上伺服器時的提示；[connectionFailureHasLocal] 決定是否
   /// 提供「改用離線搜尋」。離線模式下一卷都沒有時用 [offlineVolumesMissing]。
@@ -330,7 +379,12 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       nextStart = 0;
       totalFound = 0;
       totalTermHits = 0;
-      keywordVisibleGroups = resultSectionPageSize;
+      keywordVisibleGroups = initialKeywordVisibleGroups;
+      // 上一轮的分组总数会留在这里；不重置的话 `_revealMoreKeywordGroups`
+      // 的 `>= _keywordTotalGroups` 闸门对新搜索结果失效，捲到底能一路
+      // 放行到超过实际组数（2026-12-04 日志 `groups=230/153`）。
+      _keywordTotalGroups = 0;
+      _keywordBuiltGroups = 0;
       _scrollLoadMoreHalted = false;
     });
     unawaited(_loadKeywordResults(submittedQuery, token));
@@ -888,7 +942,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   void _revealMoreKeywordGroups() {
     AppLog.op('search.more');
     if (keywordVisibleGroups >= _keywordTotalGroups) return;
-    setState(() => keywordVisibleGroups += resultSectionPageSize);
+    // 只重建正文分區（同掃描發布那條路徑）：全頁 setState 會連帶重畫
+    // 經目／字典兩個靜止分區（上百張卡），疊在慣性滑動幀上在低端機直接
+    // 掉幀（perf.log `search.more` 後接 buildMax 200ms+ 的 frame 視窗）。
+    keywordVisibleGroups += resultSectionPageSize;
+    _offlineResultsTick.value++;
   }
 
   Future<void> search([String? value]) async {
@@ -1112,7 +1170,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       totalTermHits = 0;
       catalogVisibleCount = 1;
       dictionaryVisibleCount = 1;
-      keywordVisibleGroups = resultSectionPageSize;
+      keywordVisibleGroups = initialKeywordVisibleGroups;
+      _keywordTotalGroups = 0;
+      _keywordBuiltGroups = 0;
       _scrollLoadMoreHalted = false;
     });
     if (resultsScrollController.hasClients) {
@@ -1528,6 +1588,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _pendingOfflineProgress = null;
     _lastOfflinePublishAt = null;
     _lastOfflineSnapshotAt = null;
+    _keywordBuiltGroups = 0;
+    // 分組卡片快取會釘住上一輪的結果物件（含待展開命中）；換字／清空／
+    // 離開時主動放手，讓掃描會話 dispose 後整串物件圖真的可回收。
+    _keywordGroupCacheByWork.clear();
+    _keywordGroupCacheKey = null;
     _expandingOfflineWorks.clear();
     _offlineScanPausedByUser = false;
     _offlineScanPausedByLifecycle = false;
@@ -1679,7 +1744,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _offlinePublishTimer = Timer(_offlinePublishInterval, _flushOfflineScan);
     } else {
       // 定時器剛發完、緊接的下一筆進度事件原本會立刻再發一次，實際變成
-      // 約 6 次/秒；補足剩餘間隔再發，才真的是「最多每 300ms 一次」。
+      // 間隔不穩；補足剩餘間隔再發，才真的是「最多每 500ms 一次」。
       _offlinePublishTimer = Timer(
         _offlinePublishInterval - elapsed,
         _flushOfflineScan,
@@ -1736,9 +1801,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
     if (firstPublish || progress.finished) {
       // 第一次從「載入中」切到結果頁、以及掃完收尾，才需要動整頁結構。
+      // 卡片由分帧泵逐批建出（`_keywordBuiltGroups`），切換那一幀只有
+      // 標題與統計，不會再出現「結構切換 + 首建 10 組卡」疊同一幀的
+      // 300ms+ 尖峰。
       setState(applyProgress);
     } else {
-      // 掃描中途只重畫進度行與正文結果卡；經目／字典分區不在這條通知上。
+      // 掃描中途：只重畫正文分區（經目／字典不在這條通知上）。卡片按
+      // workKey 復用（`_keywordGroupCacheByWork`），一次發布只重建新增或
+      // 內容變化的那幾組，所以不需要再對卡片区做時間節流。
       applyProgress();
       _offlineResultsTick.value++;
     }
@@ -1763,7 +1833,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
     // 搜索結果默認全部折叠：掃描發布不自動撐開任何一卷，用戶點經名才展開。
 
-    // 每 300ms 發布一次，快照只留最近幾份；中途的 publish 不必每次都
+    // 每 500ms 發布一次，快照只留最近幾份；中途的 publish 不必每次都
     // 生成一份 4000+ 結果的不可變副本。
     final snapshotNow = DateTime.now();
     final lastSnapshot = _lastOfflineSnapshotAt;
@@ -1958,7 +2028,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       totalTermHits = 0;
       catalogVisibleCount = 1;
       dictionaryVisibleCount = 1;
-      keywordVisibleGroups = resultSectionPageSize;
+      keywordVisibleGroups = initialKeywordVisibleGroups;
+      _keywordTotalGroups = 0;
+      _keywordBuiltGroups = 0;
       _scrollLoadMoreHalted = false;
       requestToken++;
     });
@@ -2290,7 +2362,15 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       return const [];
     }
 
-    if (isLoading && !connectionFailurePrompt && !offlineVolumesMissing) {
+    if (isLoading &&
+        !connectionFailurePrompt &&
+        !offlineVolumesMissing &&
+        catalogSearchResults.isEmpty &&
+        dictionarySearchResults.isEmpty &&
+        !waitingForIndexUpdate) {
+      // 整頁 spinner 只在「三條管線都還什麼都沒有」時擋畫面；經目/字典
+      // 通常 1–2 秒先到，這時就該先畫它們，正文區顯示自己的「搜尋中…」
+      // 佔位（見 `_buildKeywordContentSlivers`），不等全文首屏。
       _searchLog(
         'render spinner pendingKeyword=$isKeywordSearchPending '
         'pendingCatalog=$isCatalogSearchPending',
@@ -2378,8 +2458,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _searchLog('building dictionary section');
     slivers.addAll(_buildDictionarySectionSlivers(context));
 
-    // 关键词分区：使用 sticky header。掃描中途的進度只驅動這一段重建，
-    // 上面兩個靜止分區（經目／字典）不隨每 300ms 的 publish 重排。
+    // 關鍵詞分區：掛在 `_offlineResultsTick` 上，掃描每次發布只重建這一段，
+    // 上面兩個靜止分區（經目／字典）不跟著重排。卡片再按 workKey 復用實例
+    // （`_keywordGroupCacheByWork`），所以發布時真正重建的只有新增／變化的
+    // 那幾組。
     _searchLog('building keyword section');
     slivers.add(
       ValueListenableBuilder<int>(
@@ -3012,56 +3094,105 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     // Work 列表，每个 work 使用 sticky header
     final groupedResults = _groupedSearchResults();
     _keywordTotalGroups = groupedResults.length;
-    final visibleGroups = offlineSearchActive
-        ? groupedResults.take(keywordVisibleGroups).toList()
-        : groupedResults;
-    final hiddenGroups = groupedResults.length - visibleGroups.length;
-
-    for (var index = 0; index < visibleGroups.length; index++) {
-      final result = visibleGroups[index];
-      final workKey = resultWorkKey(result);
-      slivers.add(
-        WorkStickyHeader(
-          key: ValueKey('work:$workKey:$index'),
-          result: result,
-          query: submittedQuery,
-          workKey: workKey,
-          isExpanded: _expandedWorkKey == workKey,
-          expandedJuan: _expandedWorkKey == workKey ? _expandedJuanKey : null,
-          scrollController: resultsScrollController,
-          onJuanTap: (juanKey) {
-            // 同一部經內點另一卷：收起先前那卷、展開這一卷；再點當前卷＝收起。
-            final activating = _expandedJuanKey != juanKey;
-            setState(() {
-              _expandedJuanKey = activating ? juanKey : null;
-            });
-            if (activating) _expandOfflineJuan(result, juanKey);
-          },
-          onExpansionChanged: (expanded) {
-            setState(() {
-              _expandedWorkKey = expanded ? workKey : null;
-              // 展開一部經＝默認打開它卷號最小的一卷（只解析這一卷）。
-              _expandedJuanKey = expanded ? _firstJuanKeyOf(result) : null;
-            });
-            if (expanded) _expandOfflineJuan(result, _expandedJuanKey);
-          },
-          onPassageTap: (passage, passages) {
-            Navigator.of(context)
-                .push<void>(
-                  MaterialPageRoute(
-                    builder: (_) => ScriptureReaderPage(
-                      passage: passage,
-                      query: submittedQuery,
-                      searchHits: passages,
-                      initialHitIndex: passages.indexOf(passage),
-                    ),
-                  ),
-                )
-                .then((_) => _loadHomeSections());
-          },
-        ),
-      );
+    // 分帧泵：目标组数（keywordVisibleGroups）与实际渲染组数
+    // （_keywordBuiltGroups）分离。一次建 10–20 张新卡在低端机单帧就要
+    // 165–332ms（2026-12-04 日志：首屏 `at=search.firstResult`、扫完后连续
+    // 捲动的 `search.more` 全程掉帧），这里每帧只放 `_keywordPumpStep` 张，
+    // 落后目标就排下一帧继续补。已建卡片走 workKey 缓存，泵帧不重画旧卡。
+    // 线上结果是用户一頁頁主动要来的，全部渲染、不分泵。
+    // 目标不超过实际组数：捲动放行可能把目标推得比当前结果还多（日志
+    // `groups=150/139`），那样泵永远追不平、白刷好几帧。
+    final wanted = offlineSearchActive
+        ? keywordVisibleGroups
+        : groupedResults.length;
+    final targetGroups = wanted > groupedResults.length
+        ? groupedResults.length
+        : wanted;
+    if (_keywordBuiltGroups > targetGroups) {
+      // 收合／换字把目标调小后，已建数跟着降，下次再放大才会重新泵。
+      _keywordBuiltGroups = targetGroups;
     }
+    if (offlineSearchActive && _keywordBuiltGroups < targetGroups) {
+      _scheduleKeywordPump();
+    }
+    final visibleGroups = groupedResults
+        .take(offlineSearchActive ? _keywordBuiltGroups : targetGroups)
+        .toList();
+    // 「剩餘」按**目标**算（不是按泵到的 built），否则泵的过程中按钮数字会
+    // 一路跳动；built 只决定这一帧实际画几张卡。
+    final hiddenGroups = groupedResults.length - targetGroups;
+
+    // 掃描發布快取：按 workKey 復用卡片（見 `_keywordGroupCacheByWork` 註解）。
+    // 查詢詞／模式／字級變動時整串作廢；**展開狀態不進 key**——它只影響
+    // 「剛被點的那一部」與「先前展開的那一部」，逐條比對即可，否則點開
+    // 一部經會把畫面内全部卡片打重建（放行 170 組時那就是幾百毫秒）。
+    final groupsKey =
+        '$submittedQuery|'
+        '${offlineSearchActive ? 'off' : 'on'}|'
+        '${MediaQuery.textScalerOf(context).scale(1.0)}';
+    if (_keywordGroupCacheKey != groupsKey) {
+      _keywordGroupCacheByWork.clear();
+      _keywordGroupCacheKey = groupsKey;
+    }
+    final fresh = <String, WorkStickyHeader>{};
+    final groups = <Widget>[];
+    for (final result in visibleGroups) {
+      final workKey = resultWorkKey(result);
+      final isExpanded = _expandedWorkKey == workKey;
+      final expandedJuan = isExpanded ? _expandedJuanKey : null;
+      final cached = _keywordGroupCacheByWork[workKey];
+      if (cached != null &&
+          identical(cached.result, result) &&
+          cached.isExpanded == isExpanded &&
+          cached.expandedJuan == expandedJuan) {
+        fresh[workKey] = cached;
+        groups.add(cached);
+        continue;
+      }
+      final card = WorkStickyHeader(
+        key: ValueKey('work:$workKey'),
+        result: result,
+        query: submittedQuery,
+        workKey: workKey,
+        isExpanded: isExpanded,
+        expandedJuan: expandedJuan,
+        scrollController: resultsScrollController,
+        onJuanTap: (juanKey) {
+          // 同一部經內點另一卷：收起先前那卷、展開這一卷；再點當前卷＝收起。
+          final activating = _expandedJuanKey != juanKey;
+          setState(() {
+            _expandedJuanKey = activating ? juanKey : null;
+          });
+          if (activating) _expandOfflineJuan(result, juanKey);
+        },
+        onExpansionChanged: (expanded) {
+          setState(() {
+            _expandedWorkKey = expanded ? workKey : null;
+            // 展開一部經＝默認打開它卷號最小的一卷（只解析這一卷）。
+            _expandedJuanKey = expanded ? _firstJuanKeyOf(result) : null;
+          });
+          if (expanded) _expandOfflineJuan(result, _expandedJuanKey);
+        },
+        onPassageTap: (passage, passages) {
+          Navigator.of(context)
+              .push<void>(
+                MaterialPageRoute(
+                  builder: (_) => ScriptureReaderPage(
+                    passage: passage,
+                    query: submittedQuery,
+                    searchHits: passages,
+                    initialHitIndex: passages.indexOf(passage),
+                  ),
+                ),
+              )
+              .then((_) => _loadHomeSections());
+        },
+      );
+      groups.add(card);
+      fresh[workKey] = card;
+    }
+    _keywordGroupCacheByWork = fresh;
+    slivers.addAll(groups);
 
     // 离线模式的"显示更多"按钮
     if (offlineSearchActive &&
@@ -3074,7 +3205,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                 if (hiddenGroups > 0) {
                   keywordVisibleGroups += resultSectionPageSize;
                 } else {
-                  keywordVisibleGroups = resultSectionPageSize;
+                  keywordVisibleGroups = initialKeywordVisibleGroups;
                 }
               }),
               child: Text(

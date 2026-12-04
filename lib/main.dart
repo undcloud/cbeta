@@ -19,6 +19,7 @@ import 'download/update_manager.dart';
 import 'home/home_page.dart';
 import 'mirror/mirror_importer.dart';
 import 'mirror/mirror_storage.dart';
+import 'scripture/cache.dart';
 import 'scripture/index_update_notification.dart';
 import 'scripture/index_update_service.dart';
 import 'search/conversion.dart';
@@ -216,6 +217,16 @@ Future<void> _initializeDeferredServices() async {
       'indexUpdate',
       indexUpdateService.initialize,
     ).catchError((_) {}),
+    // 離線模式：预热經卷清單。有 `.refs_manifest` 时只是读一个小文件（几十 ms）；
+    // 没有（首装／下载过／匯入过）才扫一次目录并补写清单，之后永远不用再扫。
+    // 放在启动空档跑，免得第一次搜索排在按鈕后面乾等（perf.log
+    // `search.dispatch → search.firstResult` 曾 2.8s）。`listRefs()` 内部会去重，
+    // 预热未完就开始搜时共用同一个 future。
+    if (offlineMode)
+      PerfLog.measure(
+        'refsWarm',
+        scriptureVolumeStore.listRefs,
+      ).catchError((_) => <ScriptureVolumeRef>[]),
   ]);
   indexUpdateService.isBusy = () =>
       downloadManager.isDownloading ||

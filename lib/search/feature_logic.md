@@ -479,7 +479,7 @@ Future<String> resolveSearchQuery(
 
 - 首页搜索同时发起全文关键字、经目检索与字典 key 检索；三个来源由 `_runKeywordSearch` 以 `unawaited(...)` **并行、异步各自落地**（各自维护 `isKeywordSearchPending`／`isCatalogSearchPending`／`isDictionarySearchPending` 与 `setState`），任一方先完成就先显示，不必等其它方；结果页仍在首页，不存在独立的「全文搜索页」入口；实测服务端与 Dart 客户端都能并行处理这些请求（同一批三个查询并行约 2 秒、串行约 5.5 秒），慢的原因不是并发冲突；
 - **輸入沒變的重複點擊直接無視**：`_executeSearch()` 在 `++requestToken` 之前先比 `rawInput` 與 `_lastSubmittedRawInput`，相同就 return（`_lastSubmittedRawInput` 只在真正送出全文搜尋時記錄，Goto 與 AI 模式不記，所以同一條 Goto 連結可以再點）。不做這層攔截時，三條管線會全部重跑：結果先清空、字典分區要重解析整本（那就是「字典搜尋結果被重置」）、離線掃描還要重建會話，使用者看到的是卡好幾秒。改過輸入、`clearSearch()`（Logo／返回鍵清空）、空輸入才會真的重搜；「清空後再搜同一個字」是新搜尋，仍會發請求並先用 `FullTextSearchCache` 頂住畫面；
-- 首页搜索结果显示为三个可折叠分区：經目搜尋結果、字典搜尋結果、正文搜尋結果；每个分区标题下的内容整体向右缩进（经目内容左内边距 24；字典/正文分组标题与卡片左右内边距 40/40，宽度与经目内容范围一致，不占满屏幕宽度；正文分区再往內一層——卷級標頭左 48、卷內容卡左 56，右側維持 40，形成「經 40 → 卷 48 → 卷內容 56」階梯縮進），首页「上次閱讀位置／最近閱讀／我的書籤」列表内容同样左缩进 24，以形成层次；经目与字典分区初始各只显示 1 条，可分别展开全部；正文分区按「作品（一级）→ 卷（二级）」分组：先由 `_groupResultsByWork` 把**同一部作品（work）跨卷的多笔结果合并成一筆**（结果以 passages 的 work 为分组键），因此一级只展示去重后的作品目录；一级 `ExpansionTile`（`_WorkResultGroup`）**默认折叠且懒惰渲染**（只在该作品第一次展开时才构建二级与命中片段，避免正文结果一次性渲染卡顿），二级卷分组在展开后默认展开并列出该卷命中片段；離線掃描的結果本來就一部經一筆，`groupResultsByWork` 遇到作品鍵全唯一時直接回傳原清單，不再複製命中清單與結果物件（掃描每 300 ms 發布一次）；
+- 首页搜索结果显示为三个可折叠分区：經目搜尋結果、字典搜尋結果、正文搜尋結果；每个分区标题下的内容整体向右缩进（经目内容左内边距 24；字典/正文分组标题与卡片左右内边距 40/40，宽度与经目内容范围一致，不占满屏幕宽度；正文分区再往內一層——卷級標頭左 48、卷內容卡左 56，右側維持 40，形成「經 40 → 卷 48 → 卷內容 56」階梯縮進），首页「上次閱讀位置／最近閱讀／我的書籤」列表内容同样左缩进 24，以形成层次；经目与字典分区初始各只显示 1 条，可分别展开全部；正文分区按「作品（一级）→ 卷（二级）」分组：先由 `_groupResultsByWork` 把**同一部作品（work）跨卷的多笔结果合并成一筆**（结果以 passages 的 work 为分组键），因此一级只展示去重后的作品目录；一级 `ExpansionTile`（`_WorkResultGroup`）**默认折叠且懒惰渲染**（只在该作品第一次展开时才构建二级与命中片段，避免正文结果一次性渲染卡顿），二级卷分组在展开后默认展开并列出该卷命中片段；離線掃描的結果本來就一部經一筆，`groupResultsByWork` 遇到作品鍵全唯一時直接回傳原清單，不再複製命中清單與結果物件（掃描 UI 每 500 ms 發布一次）；
 - 字典分区使用 `FodictService.searchByKey` 依次尝试提交词、全简体、全繁体的第一个有结果写法，命中后点击条目在**当前结果列表中就地展开/收起完整释义**（不再弹窗）；词条名、摘要与展开后的释义都使用 `_scriptureTextStyle(scriptureDisplaySettings)`，跟随显示设置的字号、字体与行高，展开前后字号一致；字典检索失败只影响该分区，不阻止关键字与经目结果；
 - 首页经目分区**完全由本机回答**：先查 App 内建的完整经目（`CatalogCache.searchWorks`，只匹配书名与编号），没命中再看本地已储存经卷的经名，全程不发请求；「選擇佛經 → 經目查詢」分页才是「本地先铺 + 远端 `/search/toc` 合并」。两者都不搜正文（细节与理由见 11.6）；
 - 作译者查询只过滤作译者元数据；
@@ -757,7 +757,7 @@ return scriptureDisplaySettings.showSimplifiedText
 - worker isolate 内的段档读取走**同步 API**（`blockingIo: true`，`statSync`／`setPositionSync`／`readSync`）：worker 本来独占 isolate，异步档 I/O 每卷一次事件回圈往返，2 万卷实测慢一个量级；主 isolate 的兜底路径必须保持异步，否则会卡住画面；
 - **段内合并区块读**：字符集筛选后同一段仍要读 ≥6 卷、且这些卷占偏移区间的一半以上时，`prefetchScan` 一次读完整个区间、在共用缓冲上直接解码与比对（`debugSidxRangeReads` 计数），把 2 万次小读压到约 256 次，并只把命中摘要带回扫描循环；零星几卷仍走逐卷读，不为几 KB 拉一个整段；
 - **经卷世代标记**：每次 `ScriptureVolumeStore.write()`／`clearAll()` 先往 `<经卷目录>/.generation` 追加一个字节；一趟扫描**完整成功且没有任何缺索引**后才把当时的世代写进 `<支援目录>/cbeta_sidx/volumes.gen`。之后扫描只要世代相符就直接信任段清单里的戳记，省掉每卷一次 `stat`（2 万卷约 250 ms）；任何写入都会推进世代，标记自然失效，不会误信过期索引；
-- **会话固定开销也压到最低**：`listRefs()` 按经卷世代缓存目录清单（两万卷重扫目录约上百毫秒，`write()`／`clearAll()` 会清掉缓存）；结果列表每块只做合并、重建限流到 300 ms 一次（画面本来就每 300 ms 才发布）；作品键插入时就按经号排好，每部经的结果物件也缓存在合并桶里，只有命中数或展开内容变了才重建，两万部经不必每块重排重配一遍，扫完时补一次完整重建；
+- **会话固定开销也压到最低**：`listRefs()` 按经卷世代缓存目录清单（两万卷重扫目录约上百毫秒，`write()`／`clearAll()` 会清掉缓存）；结果列表每块只做合并、重建限流到 300 ms 一次（画面每 500 ms 才发布，会话内部重建更密也只留最后一份）；作品键插入时就按经号排好，每部经的结果物件也缓存在合并桶里，只有命中数或展开内容变了才重建，两万部经不必每块重排重配一遍，扫完时补一次完整重建；
 
 **作品的排序键：与线上一致的 CBETA canonical 顺序**
 
@@ -804,7 +804,25 @@ return scriptureDisplaySettings.showSimplifiedText
 - 清单里的字符集**不展开成 `Set<int>`**：`SidxSegmentEntry` 只持有 `encodeRuneSet` 的字节视图，`canSkip`／`canSkipSlots` 串流解 LEB128 并与查询候补比对，2 万卷的清单解码从数百毫秒降到约一百毫秒，也省掉上百 MB 的 Set 常驻；
 - 任何「只能在 UI isolate 上扫这一块」的兜底（池已释放、卷数太少、派工失败）都走 `runOfflineScanInline()`，它与 `runOfflineScan()` 共用 `_runOfflineScan` 但**每卷之间让出一幀**。自适应后一块可长到 2000 卷，同步扫完整块会把整个 App 顶死（Android 直接报「没有响应」），这条路径绝不能再用不分段的 `runOfflineScan`；
 - 缺索引或索引过期就在扫描的 isolate 内从 `.json` 重建；旧版 `.sidx` 还在时优先解码复用，避免升级后重扫整藏。新 blob 追加进对应段，meta 在该段写完后一次提交；下载流程已经提前建好，这里只剩「下载中／旧版留下的卷」与调试删档后的兜底回填。之后每卷只剩「内存字符集判跳 →（可能命中才）按偏移读 blob」，罕见字查询连 blob 都不用打开；
-- 进度透过 `ValueNotifier<OfflineScanProgress>` 回报，页面把通知合并成最多每 300 ms 一次写入（`_offlinePublishInterval`）；只有「从载入中切到结果页」与「扫描结束」两次动整页 `setState`，中途的 publish 只改会变的字段并 `_offlineResultsTick.value++`，由正文分区的 `ValueListenableBuilder` 单独重建。经目与字典两个分区在扫描期间是静止的，不该跟着每 300 ms 的进度重排那约 130 张卡（每张一 `Text` 排版，正是原生内存爬升的来源）；`_groupedSearchResults()` 在离线时直接回传原清单并缓存列表身份，扫描期间不再每次重建都扫全表拼签名。这套「中途 publish 只重建正文分区」的方案（实验 7）2026-11-26 曾随正文搜索 UI 一并回退，同日 15:52 APK 复测发现回退后扫描期间 heap 从 200MB 抬到 280MB、每轮 publish 的字符串垃圾也回来后再度接回（内存效果从未被证伪，回退原因只是 UI 方案撤销）；`loadMore()` 在离线模式直接返回，卷动不会再触发扫描；
+- 进度透过 `ValueNotifier<OfflineScanProgress>` 回报，页面把通知合并成最多每 500 ms 一次写入（`_offlinePublishInterval`，2026-11-29 由 300ms 放宽）；只有「从载入中切到结果页」与「扫描结束」两次动整页 `setState`，中途的 publish 只改会变的字段并 `_offlineResultsTick.value++`，由正文分区的 `ValueListenableBuilder` 单独重建。经目与字典两个分区在扫描期间是静止的，不该跟着每轮的进度重排那约 130 张卡（每张一 `Text` 排版，正是原生内存爬升的来源）；`_groupedSearchResults()` 在离线时直接回传原清单并缓存列表身份，扫描期间不再每次重建都扫全表拼签名。这套「中途 publish 只重建正文分区」的方案（实验 7）2026-11-26 曾随正文搜索 UI 一并回退，同日 15:52 APK 复测发现回退后扫描期间 heap 从 200MB 抬到 280MB、每轮 publish 的字符串垃圾也回来后再度接回（内存效果从未被证伪，回退原因只是 UI 方案撤销）；`loadMore()` 在离线模式直接返回，卷动不会再触发扫描；
+- **低端机「搜索结果上下滑动卡顿」**（2026-11-29，perf.log `at=search.scroll` 的 `buildMax` 冲到 120–309ms，扫描一结束 `search.done` 就恢复流畅）：真凶都在 UI 线程的 build，逐一修掉——
+  1. `WorkStickyHeader.build()` 原本每次都算 `_juanSections()`（遍历这部经全部待展开命中、建 Map、排序），可折叠状态下卷清单根本不渲染，这份计算纯属白工；命中多的作品一次就能顶爆一帧。改成 `widget.isExpanded && _childrenBuilt` 才算，折叠时回传 `const []`。
+  2. 卷动到底放行下一页的 `_revealMoreKeywordGroups()` 原本走整页 `setState`，连带重画经目／字典两个静止分区；改成只 `_offlineResultsTick.value++`，与扫描 publish 同一条只重建正文分区的路径。（曾做过「滑动中暂缓发布、停手 250ms 补发」，用户否决——滑动时进度该照常走，改为直接降低发布频率，见下。）
+- **发布节奏**（2026-11-29 拍板，2026-12-04 简化）：
+  - 扫描进度发布间隔 300ms → **500ms**（`_offlinePublishInterval`）。
+  - **首屏放行组数 20 → 10**（`initialKeywordVisibleGroups`；后续每页仍 +20）：首建 10 组卡一帧 300ms+，减半首帧成本，其余靠滚动放行。
+  - **卡片分帧泵**（2026-12-04，取代「首屏卡片延后一帧」）：`keywordVisibleGroups` 是目标组数、`_keywordBuiltGroups` 是实际渲染组数，build 时 `take(built)`，落后就 `addPostFrameCallback` 逐帧补，追平即停。低端机实测一次建 10–20 张新卡单帧要 **165–332ms**（首屏 `at=search.firstResult` 每搜一次顿一帧；扫完后连续滑到底每放行 20 组顿一帧）。已建卡片走 workKey 缓存，泵帧不重画旧卡；「剩餘 N 部」按目标算不按 built 算，泵的过程中按钮数字不跳。线上结果全部渲染、不分泵。
+  - **泵步长（用户定案：固定 2 张/帧）**：曾实现「滑动中 1 张、停手后 6 张」的自适应步长（17:59 复测发现快速甩动时固定 2 张追不上、`jank` 连续 90–100%），但用户认为固定 2 张已足够、不想加复杂度，已**撤回**。已知残留：低端机快速连续甩动长列表时，追赶期间每帧 ~50ms（33fps 的粘滞，非冻结）；高端机本就不是问题。**将来若要按机型加大步长，候选方案（均未做）**：A＝帧反馈自调节（泵用 `SchedulerBinding.addTimingsCallback` 读上一泵帧的 buildDuration，<10ms 翻倍、>24ms 折半，免机型检测、自动收敛，同 `_adaptBatch` 思路；帧时间戳是引擎顺手记的，正式包多挂一个最小回调，开销可忽略）；B＝读 `/proc/meminfo` 分档（简单但档位拍脑袋）；C＝设备评分插件（引依赖，不必要）。
+  - **目标 clamp 到实际组数**：捲动放行可能把目标推得比当前结果还多（日志 `groups=150/139`），那样泵永远追不平、白刷好几帧；`targetGroups = min(wanted, groupedResults.length)`。
+  - **新搜索重置 `_keywordTotalGroups`/`_keywordBuiltGroups`**：上一轮留下的总数（如 4166）会让 `_revealMoreKeywordGroups` 的 `>= _keywordTotalGroups` 闸门对新搜索（实际才 153 组）失效，捲到底一路放行到 `groups=230/153`，配合发布重建出 1008–1123ms 的巨帧。三处重置点（重跑、`_runKeywordSearch`、`clearSearch`）。
+  - **整页 spinner 只在三条管线都空时显示**：`isLoading` 但经目/字典已有结果就直接画分区（正文区显示自己的「關鍵字搜尋中…」），不再让 1.5–2.8s 的全文首屏挡住已就绪的结果。
+  - 曾实现过「进度行挂 `_offlineProgressTick` 每发布刷新、卡片区挂 `_offlineResultsTick` 每 2 秒节流」（`_progressBound`/`_lastResultsTickAt`/`_expandedResultAtLastTick`），2026-12-04 改成按 workKey 缓存卡片后**全部移除**——卡片重建成本已与「变化组数」成正比，每次发布直接重建整段正文分区即可，进度数字照常每 500ms 跳，代码更简单。
+- **2026-11-29 第二轮 → 2026-12-04 修正**：停手后的扫描 publish 仍单帧 build 200–433ms（贵的是发布本身——重建整串 `WorkStickyHeader`）。第一版缓存**按位置**逐位比对 `identical(oldSource[index], result)`，但 2026-12-04 的十连搜日志暴露致命缺陷：扫描把每块按段分给多个 worker（`_bucketTargetsBySegment`），回来的顺序**不是** canonical 序，`_insertOrderedWork` 会往有序表**中间**插入新作品、把后面每组的位次整体挪动，于是插入点之后的卡片全部判为「变了」而重建——放行 170 组时实测单帧 **1637ms**（`at=search.scroll`）。改成 **按 workKey 索引**：`_keywordGroupCacheByWork: Map<String, WorkStickyHeader>`，值直接存卡片 widget（`result`／`isExpanded`／`expandedJuan` 都是它的公开栏位，足以判断要不要重建）。位置挪动不影响命中；展开状态**逐条比对、不进 key**，所以点开一部经只重建受影响的那一两张卡，而不是画面内全部 170 张。卡片 key 也从 `work:$workKey:$index` 改成 `work:$workKey`（`groupResultsByWork` 保证 workKey 唯一，且扫描插位时 index 会变）。key 只含查询词／模式／字级，变动时整串作废；`_stopOfflineScan()` 清空缓存，避免钉住上一轮结果物件图。**维护约束**：缓存正确性押在「`ScriptureSearchResult` 不可变 + revision 纪律」上，将来若有人原地改 result 内容而不换对象，卡片会静默显示旧数据。
+  - 搜索首帧慢的另一半：`search.dispatch → search.firstResult` 2.8s，大头是冷 `listRefs()`（两万多档案的目录扫描 ~2s）串在 `_hasLocalVolumes()` 与扫描 `prepare()` 上各跑一次。修：`ScriptureVolumeStore.listRefs()` 加 **in-flight 去重**（有扫描在跑就共用同一 future，**不因世代推进另起一轮**——用户拍板：宁可清单短暂偏旧、刚下载完就搜要再搜一次刷新，也不多扫一遍目录）；`main.dart` 延后初始化里离线模式预热 `refsWarm`，第一次搜索多半直接命中缓存。
+  - **清单持久化（2026-12-04，取代「每次启动重扫目录」）**：见下方「11.4.3 经卷清单持久化」。有了清单档后 `refsWarm` 不再是 4s 磁盘遍历，而是一次 ~220KB 顺序读（几十毫秒），启动代价基本消失。
+  - 复测确认（18:13 会话）：`dispatch→firstResult` 2796ms→1500ms（去重生效，搜索与 `refsWarm` 共用 future）；扫描中后期 publish 降到 ~40ms；`search.done` 后滑动 `jank 2%→0%`、`buildMax=2.3ms`。残余：首建卡片 540ms/394ms 两帧——由「首屏 10 组＋延后一帧」消掉。
+  - 复测确认（2026-12-04 17:19 会话，workKey 缓存版）：扫描 publish 稳定 **30–40ms**（上一版按位置的 1637ms 巨帧消失）；`refsWarm took=1514ms`（世代推进后重建清单，仍远好于扫目录 3971ms；清单命中时 560ms）；`dispatch→firstResult` 498–720ms。新暴露的两处——首屏 `at=search.firstResult` 241–332ms（一次建 10 张）与扫完后连续 `search.more` 每放行 20 组 165–315ms（sec 116–140 持续掉帧）——由**卡片分帧泵**消掉；`groups=230/153` 的失控放行由**重置 `_keywordTotalGroups`** 修掉。
+  - 复测确认（2026-12-04 17:59 会话，固定 2 张/帧的泵版）：巨型帧（1637/1123/1008ms）彻底消失、扫描 publish 30–40ms 维持；但**快速甩动**时目标每次触底 +20、泵每帧只补 2 张追不上，追赶期间每帧 55–75ms、`jank` 连续 90–100%（18:01:54–18:02:20 段，`groups=270→1110`）。当时曾改**自适应步长**（滑动中 1 张/帧、停手 6 张/帧）+ 目标 clamp——步长部分用户复核后撤回（见上「定案」），**目标 clamp 保留**（修 `groups=150/139` 空转）。
 - 中断方式：换新搜索、`clearSearch()`、离开页面（`dispose`）都会 `_stopOfflineScan()`；App 进入后台时 `didChangeAppLifecycleState` 自动 `pause()`，回前台自动 `resume()`；用户可用正文分区的「暫停掃描／繼續掃描」按钮就地暂停（暂停只管「不再排下一块」，已交出去的那一块仍会跑完）；
 - **「看不見結果頁」等於取消 + 釋放**：結果頁被上一頁完全蓋住（`_ownRoute.secondaryAnimation.status == completed`）就 `pause()` 並 `releaseSharedOfflineScanPool()`，回到結果頁（`dismissed`）才 `resume()`，worker 由下一块掃描惰性重建；`clearSearch()` 同樣釋放池。代價是開一趟閱讀器回來要多等一次 worker 冷啟動（幾百毫秒），換來的是「使用者在讀經文時主執行緒不再被一批批經卷排著」；
 - 只在主 isolate 上跑的兩條兜底路徑一定要能被叫停，否則 dispose 只是「不再排下一塊」，手上那一塊（自適應後可達 2000 卷）照樣把主執行緒排死：`runOfflineScanInline(request, shouldAbort: ...)` 在每卷之間檢查（會話傳入 `_disposed`；`OfflineScanPool.run` 那三個退回主 isolate 的分支把同一個閉包接力傳下去），`searchOfflineCatalog(query, shouldAbort: ...)` 在每部經之前檢查（呼叫端傳 `!mounted || token != requestToken`）；後者的讓幀計數也從「只有命中才算」改成「讀幾部就讓」，沒命中時不再從不讓幀；
@@ -828,10 +846,21 @@ return scriptureDisplaySettings.showSimplifiedText
 
 ### 11.4.1 结果分页与显示
 
+- **已知测试影响（2026-12-04，未改测试，等用户决定）**：`test/widget_test.dart`
+  的「offline search scans local volumes incrementally」在首屏放行组数 20→10
+  之后**必失败**（`Some tests failed`，唯一一条）。原因不是 bug：该测试用一次
+  `drag(0, -10000)` 离散拖到底，然后断言「測試經21」出现在树上——旧版首屏 20 组
+  时，第 21 组正好是放行后的第一张新卡、紧贴视口下缘，落在 sliver cacheExtent
+  内会被构建；首屏 10 组后，一次拖动的视口停在第 10 组末尾，放行到 30 组时第
+  21 组在视口下方约 700px，超出 cacheExtent，尚未 layout 所以找不到。实测插桩
+  确认放行与重建都正常（`cards built n=30 vis=30`），纯粹是断言依赖旧的 20 组
+  几何。处理选项（由用户挑）：测试里改成拖两次／`scrollUntil`／先
+  `ensureVisible`，或断言改成「第 11 组」；Agent 不自行改测试。
+
 - 离线结果不分页：每次发布的是会话累计的全部命中快照（`progress.results`），`hasMore` 表示「还没扫完」；统计列固定用「已找到 N 部、V 卷，共 M 處出現」的口径（`totalFound` = 命中作品数，`hitVolumes` = 命中卷数），扫描中再追加「（已掃描 X/Y 卷）」。「已載入全部 N 筆結果」页尾只属于线上模式；线上/本地计数口径与历史快照见 `lib/search/count_alignment.md`；
 - 作品卡片上限**只作用于离线扫描模式**：扫描会自己累积几百部作品，所以正文分区只渲染前 `keywordVisibleGroups` 部（每页 `_resultSectionPageSize = 20` 部）；线上结果是使用者一頁一頁主动要来的，全部渲染，否则「載入更多結果」换来的新一批会被上限挡住、看起来像没反应；
 - 两种分页按钮互斥，不重复出现：离线模式只有「顯示更多作品（剩餘 N 部）／收合多顯示的作品」，线上模式只有「載入更多結果」；按钮排在清单尾端，画面内没有卷到底时不会被构建；
-- 向下卷动是两种模式的主要推进方式（`_onResultsScroll`）：离线模式到底就 `_revealMoreKeywordGroups()` 再放行一页卡片，线上模式到底就 `loadMore(fromScroll: true)` 发下一批请求；扫描期间每 300 ms 发布一次快照，若几百张卡片全部挂在一棵 `Column` 上，点击最后一卷时整串卡片会跟着重画而卡死；
+- 向下卷动是两种模式的主要推进方式（`_onResultsScroll`）：离线模式到底就 `_revealMoreKeywordGroups()` 再放行一页卡片，线上模式到底就 `loadMore(fromScroll: true)` 发下一批请求；扫描期间每 500 ms 发布一次快照，若几百张卡片全部挂在一棵 `Column` 上，点击最后一卷时整串卡片会跟着重画而卡死；
 - 页面被其它路由盖住时（`_ownRoute.secondaryAnimation` 监听 + `isCurrent` 判断），进度只存进 `_pendingOfflineProgress`，等转场结束（`dismissed`）再一次性 flush，避免打开阅读器动画期间还在重建整页。
 
 ### 11.4.2 全域離線模式與索引除錯入口
@@ -845,12 +874,54 @@ return scriptureDisplaySettings.showSimplifiedText
 - **APP 升級後自動補索引**：`lib/scripture/index_update_service.dart` 把 `sidxFormatVersion`、`sidxNormVersion`、`sidxFlagsApplied` 組成 `currentIndexVersion`，完成版本記在 SharedPreferences `cbeta_sidx_index_version`（只在完整走完全部經卷後才寫）。啟動時若本機標記缺失或較低，等第一幀後在背景用 `rebuildIndexes(batchSize: 64)` 逐卷增量重建；single-flight，且每批前若 `DownloadManager`／`UpdateManager` 正在跑就暫緩。沒有本地經卷時只記版本、不顯示進度。重建期間下載管理面板顯示「搜尋索引更新」卡片，首頁入口按鈕也会随之显示进行中状态；
 - **離線全文搜尋遇到索引更新會等待**：`_loadKeywordResults` 在離線分支先看 `indexUpdateService`。版本落後就先啟動更新；若更新進行中，頁面顯示同一張進度卡（不建立 `OfflineScanSession`、不查舊索引），`waitForCompletion()` 後自動續跑原本的查詢。切換查詢、模式或清空搜尋時，舊的等待因 `requestToken` 不符而不再寫回畫面。重建失敗時仍會續跑搜尋，索引缺漏由掃描端逐卷補建。
 
+### 11.4.3 经卷清单持久化（`.refs_manifest`）
+
+- 離線搜尋前要先把「手機裡存了哪些經卷」列成 `List<ScriptureVolumeRef>`，做法是
+  掃 `cbeta_scripture/` 目錄；兩萬多檔在低端機要 ~4s，是首屏慢的大頭。經卷只在
+  下載／匯入時變動，所以把清單存成檔（`cbeta_scripture/.refs_manifest`），下次
+  直接讀檔，不再掃目錄（`lib/scripture/cache.dart` `_loadPersistedRefs`／
+  `_persistRefs`）；
+- 格式：第一行是建清單時的**經卷世代**（`.generation` 檔長度），之後每行一個
+  `WORK-JUAN` key。只存 key 不存路徑——路徑一律由目錄拼回（`_loadPersistedRefs`
+  重組時用 `directory.path`，與 `pathFor()`、`write()`、鏡像匯入的落盤路徑同一個
+  規則），2 萬條約 220KB，順序讀幾十毫秒；
+- 讀取時**世代必須對得上**才採用；對不上、檔不存在、任何一行解析失敗，一律
+  退回掃目錄，掃完補寫一份。所以繞過 `write()` 的建檔（鏡像匯入自己寫 `.json`
+  後 `bumpVolumesGenerationSync`）會讓舊清單自動失效，**不會漏卷**；
+- `write()`／`clearAll()` 都先推進世代，等於宣告清單作廢——下次 `listRefs()`
+  重掃目錄並重寫清單。代價是「下載完就搜」那一趟仍要掃目錄（用戶已拍板：這種
+  邊緣情形不必增量維護清單，宁可多掃一次，也不要清單與檔案不一致）；
+- 掃目錄期間剛好卡在 `write()` 的「世代已前進、檔案還沒出現」空檔時，清單會少
+  這一卷卻標著新世代。`_scanRefs` 寫完清單後再讀一次世代，動過就刪掉清單，下次
+  重掃（殘餘的極窄窗口留給下一次寫入自動失效）；
+- `clearAll()` 另外顯式刪清單檔（它不以 `.json` 結尾，刪卷檔的迴圈不會碰到它）；
+  `.refs_manifest.tmp` 是寫入用的暫存檔，`rename` 是原子的，不會留半截檔；
+- 網頁版（`kIsWeb`）沒有檔案系統，`listRefs()` 仍走 SharedPreferences key 遍歷，
+  與清單檔無關；
+- **與既有 `work_juans.json` 的關係（兩份清單並存，職責不同）**：
+  `cbeta_downloads/work_juans.json`（`DownloadManager._workJuans`，
+  `download_store.saveWorkJuans`）早就存在，但它記的是「**各作品的真實卷號清單**」
+  （經目只給卷數 N，實際卷號要從壓縮檔解析），用途是下載完整性判斷
+  （`isWorkDownloaded`／`_expectedJuans`／`_isItemComplete`），**不是**「磁碟上有
+  哪些檔案」的帳本，所以搜索不能拿它頂替 `.refs_manifest`：
+  - 更新範圍：`_adoptWorkJuans` 共四個呼叫點——下載流程兩處
+    （`download_manager.dart:541/558`，分别是經目卷號與壓縮檔卷號），匯入流程兩處
+    （699/762，在 `importVolumes`／`registerImportedVolumes` 內部）。所以鏡像匯入
+    **會**更新 `work_juans.json`；
+  - **唯一不更新它的是閱讀器聯網回讀存本地**（`reader_page.dart:1061/1139` 直接
+    `scriptureVolumeStore.write()`，不經 `downloadManager`）。後果只是下載面板把
+    那卷當成「未下載」（可能重複下載一次），**不影響搜索**——因為 `write()` 會
+    推進世代，`.refs_manifest` 自動失效、下次 `listRefs()` 重掃目錄補上；
+  - 用戶已拍板：這兩條路徑**不改**（不為統一帳本去動閱讀器與匯入流程）。
+- 有了清單檔，`main.dart` 的 `refsWarm` 預熱從「4s 目錄掃描」降成「讀一個小
+  檔」，啟動代價基本消失，保留它是為了讓第一次搜索完全不用等 I/O。
+
 ### 11.5 在线全文延迟
 
 - `_fetchSearchBatch` 只发 `q`、`start`、`rows`、`around`，**不再请求 `facet`**：实测 `facet=1` 会让服务器多做一轮汇总，同一查询慢 2～6 倍（单字如「来」可差十几秒），而回传的分面栏位在本 App 没有任何使用者；
 - 单字查询仍有服务端下限（约 3.5～4 秒），这是移除 `facet` 后剩下的时间，客户端无法再压缩；
 - 因此 `_loadKeywordResults` 采用 stale-while-revalidate：先发 `_searchAllInOne`，但只要 `FullTextSearchCache.get(query, offline: false)` 有上次的線上快照就立刻用它的 `results` / `nextStart` / `totalFound` / `totalTermHits` / `hasMore` 顶住画面（并把 `isLoading` 关掉），API 回来后整批取代并重新 `remember`；同一个字再查第二次时不再面对空白转圈；
-- `FullTextSearchCache` 最多保留 **3 份快照**（LRU，`get` 也算一次使用）：离线发布虽每 300ms 一次，但快照只在扫完或距上次 ≥2 秒才写入。超出上限淘汰最旧查询——十连搜时十份 4000+ 结果与待展开命中不能全部钉在内存里，代价是再查更早的词要重扫；
+- `FullTextSearchCache` 最多保留 **3 份快照**（LRU，`get` 也算一次使用）：离线发布虽每 500ms 一次，但快照只在扫完或距上次 ≥2 秒才写入。超出上限淘汰最旧查询——十连搜时十份 4000+ 结果与待展开命中不能全部钉在内存里，代价是再查更早的词要重扫；
 - `_FullTextSearchCache` 是静态 Map，测试之间会互相污染，所以提供 `debugReset()`，并由档案外的 `resetFullTextSearchCache()` 在 `setUp` 调用；
 - 词典候选统计（`countKeyMatches`）已改为只读 key 索引：首次建 sidecar 约 278 ms、之后重启约 30 ms、同进程重复统计约 12 ms（9 部词典、去重后 75302 条 key 实测；改写前冷启动约 435 ms）。它从来不是搜索慢的原因，改的理由是省掉「统计把辞典正文挤出 LRU → 字典分区重解析」这笔互相拖累的账。
 - 字典分区查询（`searchByKey`）同样先用 key 索引预筛：41 部词典里没有 key 命中的不再整本解析。28 部真实词典实测，无命中/冷门词从「所有词典整本解析」降到 49 ms（重启后，sidecar 已存在）/ 6 ms（同进程），命中 1 部的冷门词 38 ms；命中多部、凑满 200 笔的常见词仍需解析命中的几部（约 230–260 ms）。

@@ -312,7 +312,7 @@ List<ScriptureSearchResult> groupResultsByWork(
   List<ScriptureSearchResult> results,
 ) {
   // 離線結果本來就一部經一筆；不必為了「分組」把整份命中清單與結果物件
-  // 再複製一次（掃描每 300ms 發布一次，快路徑省下的是主 isolate 的持續配置）。
+  // 再複製一次（掃描 UI 每 500ms 發布一次，快路徑省下的是主 isolate 的持續配置）。
   final seen = <String>{};
   for (final result in results) {
     if (!seen.add(resultWorkKey(result))) return _mergeResultsByWork(results);
@@ -632,10 +632,17 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
   Widget build(BuildContext context) {
     super.build(context);
 
-    final juans = _juanSections();
     // 同一時刻最多只展開一部經的一卷：展開哪一卷完全由父層的
     // `expandedJuan` 決定（null＝本部的卷全部收起）。
     final activeJuan = widget.isExpanded ? widget.expandedJuan : null;
+    // 摺疊狀態下卷清單根本不會渲染：`_juanSections()` 要遍歷這部經的全部
+    // 待展開命中並建 Map／排序，離線掃描每 500ms 發布一次、每次重建首屏全部組，
+    // 命中多的作品光這一段就能把單幀 build 頂到百毫秒級（perf.log
+    // `at=search.scroll` 的 buildMax 爆掉、低端機滑不動）。只有真的展開且
+    // 已建立子節點時才算，摺疊時回傳常數空清單。
+    final juans = (widget.isExpanded && _childrenBuilt)
+        ? _juanSections()
+        : const <_JuanSection>[];
 
     return SliverMainAxisGroup(
       key: _groupKey,
