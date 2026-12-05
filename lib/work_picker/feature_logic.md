@@ -22,6 +22,9 @@
 - **離線模式**（`search/offline_preference.dart`）下經目查詢只查內建
   `CatalogCache`，不發 `/stable/search/toc`；Goto 只查本地已下載經卷，找不到
   直接提示下載或切換聯網，不會先等遠端逾時。
+- AppBar 右側下載入口是**文字按鈕「下載」**（非圖標，方便使用者找到入口；
+  詞典分頁顯示「下載」走詞典面板，其餘分頁走經文下載流程），進入下載模式後
+  變為「取消下載」；旁邊保留「下載管理」圖標按鈕不變。
 
 ## creator_collation.dart
 

@@ -1493,16 +1493,22 @@ class _WorkPickerPageState extends State<WorkPickerPage>
           ),
         ),
         if (selectedTab == _tabDict)
-          IconButton(
-            tooltip: displayText('下載全部詞典', context),
-            onPressed: _openFodictDownloadPanel,
-            icon: const Icon(Icons.download_rounded),
+          Tooltip(
+            message: displayText('下載全部詞典', context),
+            child: TextButton(
+              onPressed: _openFodictDownloadPanel,
+              child: Text(displayText('下載', context)),
+            ),
           )
         else
-          IconButton(
-            tooltip: displayText(downloadMode ? '取消下載模式' : '下載', context),
-            onPressed: _toggleDownloadMode,
-            icon: Icon(downloadMode ? Icons.close : Icons.download_rounded),
+          // 用「下載」兩個字取代圖標：部分使用者找不到圖標入口。
+          // 下載模式下寫「取消下載」，避免與底部列的「取消」撞名。
+          Tooltip(
+            message: displayText(downloadMode ? '取消下載模式' : '下載', context),
+            child: TextButton(
+              onPressed: _toggleDownloadMode,
+              child: Text(displayText(downloadMode ? '取消下載' : '下載', context)),
+            ),
           ),
       ],
     ),
