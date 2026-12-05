@@ -325,7 +325,7 @@ Future<String> preferredQueryForInput(String rawInput);
 
 只有调用方传入 `keyMatchCounter` 时才会统计和排序：
 
-- 首页：非 AI 模式且已取得词典目录时传入，统计范围为**编号 028 之后的词典**（001–028 的词典 key 是简体，对繁体经文候选没有参考价值；当前实际只有内建 030 丁福保）；AI 模式或目录不可用时不统计；
+- 首页：已取得词典目录时传入，统计范围为**编号 028 之后的词典**（001–028 的词典 key 是简体，对繁体经文候选没有参考价值；当前实际只有内建 030 丁福保）；目录不可用时不统计；
 - 词典查询：始终传入，同样只统计编号 028 之后的词典，`countScope` 只以词典目录为准；
 - 卷内搜索、经目查询、作译者查询：不传入。
 
@@ -366,7 +366,7 @@ Future<String> preferredQueryForInput(String rawInput);
 - **按搜索按钮/键盘搜索键**：
   - 如果当前输入等于待搜索选择的 `rawInput` 或 `query`，直接提交待搜索选择；
   - 否则用 `resolveSearchQuery` 重新解析（见 5.5），即取候选框第一项；
-  - 实际查询词与输入框文字不同时，输入框同步显示实际查询词（AI 模式没有候选面板，不改动）；
+  - 实际查询词与输入框文字不同时，输入框同步显示实际查询词；
 - **光标/选区变化**：只有文字没有变化时保留待搜索选择；
 - **修改文字**：清除待搜索选择，并通知父组件 `onSelectionChanged(null)`；
 - **清空输入**：如果仍有焦点且有历史记录，浮层切换为历史列表，而不是直接隐藏；
@@ -406,7 +406,6 @@ Future<String> preferredQueryForInput(String rawInput);
 |---|---|---|
 | 首页关键字搜索 | 写入原始输入 | 写入 `rawInput -> query` |
 | 首页 Goto | 写入 Goto 输入 | 写入 `rawInput -> rawInput` |
-| 首页 AI 模式 | 写入原始输入 | 写入 `rawInput -> rawInput` |
 | 卷内搜索 | 不写 | 写入 |
 | 经目查询 | 不写 | 写入 |
 | 作译者查询 | 不写 | 写入 |
@@ -466,7 +465,6 @@ Future<String> resolveSearchQuery(
 | 入口 | 输入组件 | 候选面板 | 实际查询 | 记录 | Goto |
 |---|---|---|---|---|---|
 | 首页关键字搜索 | `SearchInput` | 有，实时，含词典 key 命中数 | 选中候选 / 精确历史 / 候选框第一项 | history + selection | 转换前先判断并执行 |
-| 首页 AI 模式 | 首页 `SearchInput` + AI 页面 `TextField` | 首页非空时关闭；AI 页无 | 首页把原始输入交给 AI 页；AI 页用 `convert` 首选 | 首页写 raw/raw | 首页在进入 AI 前判断 |
 | 首页全文/经目结果 | 同上 | 有，实时 | 选中候选 / 精确历史 / 首选 + key 命中统计 | 同上 | 同上 |
 | 卷内搜索 | `SearchInput` | 有，实时 | 选中候选 / 精确历史 / 首选 | 仅 selection | 不执行；Goto 形状输入也会抑制候选 |
 | 经目查询（选择佛经） | `SearchInput` | 有，实时 | 选中候选 / 历史 / `preferredQueryForInput` | 仅 selection | 不执行 |
@@ -478,7 +476,7 @@ Future<String> resolveSearchQuery(
 补充：
 
 - 首页搜索同时发起全文关键字、经目检索与字典 key 检索；三个来源由 `_runKeywordSearch` 以 `unawaited(...)` **并行、异步各自落地**（各自维护 `isKeywordSearchPending`／`isCatalogSearchPending`／`isDictionarySearchPending` 与 `setState`），任一方先完成就先显示，不必等其它方；结果页仍在首页，不存在独立的「全文搜索页」入口；实测服务端与 Dart 客户端都能并行处理这些请求（同一批三个查询并行约 2 秒、串行约 5.5 秒），慢的原因不是并发冲突；
-- **輸入沒變的重複點擊直接無視**：`_executeSearch()` 在 `++requestToken` 之前先比 `rawInput` 與 `_lastSubmittedRawInput`，相同就 return（`_lastSubmittedRawInput` 只在真正送出全文搜尋時記錄，Goto 與 AI 模式不記，所以同一條 Goto 連結可以再點）。不做這層攔截時，三條管線會全部重跑：結果先清空、字典分區要重解析整本（那就是「字典搜尋結果被重置」）、離線掃描還要重建會話，使用者看到的是卡好幾秒。改過輸入、`clearSearch()`（Logo／返回鍵清空）、空輸入才會真的重搜；「清空後再搜同一個字」是新搜尋，仍會發請求並先用 `FullTextSearchCache` 頂住畫面；
+- **輸入沒變的重複點擊直接無視**：`_executeSearch()` 在 `++requestToken` 之前先比 `rawInput` 與 `_lastSubmittedRawInput`，相同就 return（`_lastSubmittedRawInput` 只在真正送出全文搜尋時記錄，Goto 不記，所以同一條 Goto 連結可以再點）。不做這層攔截時，三條管線會全部重跑：結果先清空、字典分區要重解析整本（那就是「字典搜尋結果被重置」）、離線掃描還要重建會話，使用者看到的是卡好幾秒。改過輸入、`clearSearch()`（Logo／返回鍵清空）、空輸入才會真的重搜；「清空後再搜同一個字」是新搜尋，仍會發請求並先用 `FullTextSearchCache` 頂住畫面；
 - 首页搜索结果显示为三个可折叠分区：經目搜尋結果、字典搜尋結果、正文搜尋結果；每个分区标题下的内容整体向右缩进（经目内容左内边距 24；字典/正文分组标题与卡片左右内边距 40/40，宽度与经目内容范围一致，不占满屏幕宽度；正文分区再往內一層——卷級標頭左 48、卷內容卡左 56，右側維持 40，形成「經 40 → 卷 48 → 卷內容 56」階梯縮進），首页「上次閱讀位置／最近閱讀／我的書籤」列表内容同样左缩进 24，以形成层次；经目与字典分区初始各只显示 1 条，可分别展开全部；正文分区按「作品（一级）→ 卷（二级）」分组：先由 `_groupResultsByWork` 把**同一部作品（work）跨卷的多笔结果合并成一筆**（结果以 passages 的 work 为分组键），因此一级只展示去重后的作品目录；一级 `ExpansionTile`（`_WorkResultGroup`）**默认折叠且懒惰渲染**（只在该作品第一次展开时才构建二级与命中片段，避免正文结果一次性渲染卡顿），二级卷分组在展开后默认展开并列出该卷命中片段；離線掃描的結果本來就一部經一筆，`groupResultsByWork` 遇到作品鍵全唯一時直接回傳原清單，不再複製命中清單與結果物件（掃描 UI 每 500 ms 發布一次）；
 - 字典分区使用 `FodictService.searchByKey` 依次尝试提交词、全简体、全繁体的第一个有结果写法，命中后点击条目在**当前结果列表中就地展开/收起完整释义**（不再弹窗）；词条名、摘要与展开后的释义都使用 `_scriptureTextStyle(scriptureDisplaySettings)`，跟随显示设置的字号、字体与行高，展开前后字号一致；字典检索失败只影响该分区，不阻止关键字与经目结果；
 - 首页经目分区**完全由本机回答**：先查 App 内建的完整经目（`CatalogCache.searchWorks`，只匹配书名与编号），没命中再看本地已储存经卷的经名，全程不发请求；「選擇佛經 → 經目查詢」分页才是「本地先铺 + 远端 `/search/toc` 合并」。两者都不搜正文（细节与理由见 11.6）；
@@ -488,9 +486,6 @@ Future<String> resolveSearchQuery(
 - 所有 `SearchInput` 入口共用同一套候选生成与「点击只填充、不搜索」交互；
 - 首页搜索按钮传入的 `query` 为空，由待搜索选择或 `resolveSearchQuery` 决定；经目查询按钮由 `_searchToc` 使用待搜索选择或 `preferredQueryForInput`；
 - **未選候選直接提交時，輸入框同步成實際查詢詞**：`_executeSearch()` 解析出 `query` 後，若它與框裡文字不同（例：輸入簡體、實際搜繁體），把 `searchController` 改寫成 `query` 並游標置尾，避免框裡還是簡體、結果卻是繁體而誤以為搜的是原本那幾個字（與點選候選後填充輸入框的行為一致）。與此同時 `_lastSubmittedRawInput` 記錄的是最終框裡文字（`query`）而不是原始輸入，否則轉換後再點一次搜尋會被上一條的重复点击拦截放过、三條管線重跑；
-- AI 页面没有候选面板，直接使用 `convert` 的首选候选；
-- 首页 AI 模式下，空输入仍会显示历史；点击历史行后按搜索键会走 AI 分支，使用 `rawInput` 并忽略 `selectedQuery`，最终交给 AI 页的仍是原始输入；
-- 首页先判断 Goto、再判断 AI 模式，因此 Goto 表达式在 AI 模式下也会打开 Goto；
 - 词典查询的候选与记录细节见第九章；词典输入即使形似 Goto 也不会执行 Goto，只会按词条 key 查询。
 
 ---
@@ -507,9 +502,9 @@ Future<String> resolveSearchQuery(
 
 执行规则：
 
-- **仅首页关键字搜索**在 AI 模式判断和简繁转换之前自动判断 Goto；命中就记录搜索记录并打开 Goto，不进入候选流程；
+- **仅首页关键字搜索**在简繁转换之前自动判断 Goto；命中就记录搜索记录并打开 Goto，不进入候选流程；
 - 「选择佛经 → Goto 查询」是独立入口，使用普通 `TextField`，始终规范化并请求 `/juans/goto`，不做简繁候选；
-- 卷内搜索、经目查询、作译者查询、词典查询、AI 页面都不会把输入自动解释为 Goto；
+- 卷内搜索、经目查询、作译者查询、词典查询都不会把输入自动解释为 Goto；
 - 但 `buildSearchChoices` 对所有 `SearchInput` 都检查 Goto 表达式，因此这些入口输入 Goto 形状的文字时不会显示候选面板，提交后按普通关键字/元数据处理。
 - **行號比本地錨點更細時落在之前最近的錨點**：下載壓縮檔的 HTML 只有段落級 `lineInfo` 錨點（《七佛經》卷一只有 `0150a05/0150a07/0150a11/…`），而 CBETA 引文是逐行行號（`p. 150a9` 的錨點根本不在檔內）。`passage_resolver.dart` 的 `nearestLocalLinehead` 先在每一卷取「目標之前最近的錨點」，`findLocalVolumeForLinehead` 據此選出該卷；送給閱讀器的仍是**原始逐行行號**，讓閱讀器的 `_resolveArchiveAnchorTarget` 在同一卷內再挑一次最近錨點——同一個段落錨點可能領頭好幾段（`0150a07` 出現兩次），帶細行號才能選到「共坐思惟」那一段而不是第一段。改成本地直接換成段落錨點會讓位置退回該錨點的第一段。
 - 只有本地完全沒有任何 ≤ 目標的錨點（該經沒下載或目標在第一個錨點之前）才回報 `離線模式下，本地尚未儲存「…」所在的經卷`。

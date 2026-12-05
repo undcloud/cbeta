@@ -16,6 +16,8 @@
 
 ## 已知事项
 
+- **目前無 UI 入口**：首頁搜尋框的「AI 模式」切換按鈕已因線上 AI API 失效而
+  移除（`home_page.dart` 不再引用 `AiSearchPage`），模組保留以備 API 恢復後
+  重新接回；
 - 服务地址与请求头见 `cbeta_api_headers.dart`；
-- 相关测试：`test/ai_service_test.dart`（网络层 mock），页面级交互在
-  `test/widget_test.dart`。
+- 相关测试：`test/ai_service_test.dart`（网络层 mock）。

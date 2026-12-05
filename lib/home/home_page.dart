@@ -23,7 +23,6 @@ import '../common/perf_log.dart';
 import '../download/catalog_cache.dart';
 import '../settings/display_settings.dart';
 import '../feedback/feedback_dialog.dart';
-import '../ai/ai_search_page.dart';
 import '../app_update/app_update.dart';
 import '../dictionary/dictionary_sticky_headers.dart';
 import '../reader/reader_page.dart';
@@ -162,7 +161,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   List<String> recentSearches = [];
   int recentReadingsVisibleCount = initialRecentReadingsCount;
   bool showAllHomeBookmarks = false;
-  bool aiMode = false;
   bool offlineSearchActive = false;
   OfflineScanSession? offlineSearchSession;
   int offlineScannedVolumes = 0;
@@ -984,21 +982,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     // 輸入沒變就再點一次搜尋：全文、經目、字典三條管線會全部重跑，畫面上的結果
     // 先被清空、字典還要重解析整本，看起來就是卡好幾秒。這種點擊當沒發生過。
     if (rawInput.isNotEmpty && rawInput == _lastSubmittedRawInput) return;
-    AppLog.op(
-      'search',
-      note: '${offlineMode ? 'off' : 'net'}${aiMode ? ' ai' : ''}',
-    );
+    AppLog.op('search', note: offlineMode ? 'off' : 'net');
     PerfLog.mark(
       'search.submit',
-      detail:
-          'mode=${offlineMode ? 'offline' : 'online'}'
-          '${aiMode ? ' ai' : ''} q=$rawInput',
+      detail: 'mode=${offlineMode ? 'offline' : 'online'} q=$rawInput',
     );
     final token = ++requestToken;
-    _searchLog(
-      'submit raw="$rawInput" offline=$offlineMode ai=$aiMode token=$token',
-    );
-    final navigator = Navigator.of(context);
+    _searchLog('submit raw="$rawInput" offline=$offlineMode token=$token');
     final messenger = ScaffoldMessenger.of(context);
     FocusScope.of(context).unfocus();
     if (rawInput.isEmpty) {
@@ -1041,29 +1031,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       }
       if (!mounted || token != requestToken) return;
       await _openGotoSearch(rawInput, token);
-      return;
-    }
-
-    if (aiMode) {
-      if (offlineMode) {
-        messenger.showSnackBar(
-          const SnackBar(content: Text('離線模式下不支援 AI 搜尋，請先切換到聯網模式。')),
-        );
-        return;
-      }
-      try {
-        await _recordSearchEntry(rawInput, rawInput);
-      } catch (error) {
-        if (mounted) {
-          messenger.showSnackBar(SnackBar(content: Text('儲存搜尋記錄失敗：$error')));
-        }
-      }
-      if (!mounted || token != requestToken) return;
-      navigator.push(
-        MaterialPageRoute<void>(
-          builder: (_) => AiSearchPage(initialQuery: rawInput),
-        ),
-      );
       return;
     }
 
@@ -2118,11 +2085,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                     recentSearches: recentSearches,
                     onSearch: _onSearchSelection,
                     onClear: clearSearch,
-                    aiMode: aiMode,
-                    onToggleAiMode: () => setState(() => aiMode = !aiMode),
                     onSelectionChanged: (selection) =>
                         _pendingSearchSelection = selection,
-                    keyMatchCounter: aiMode || _fodictBaseDir == null
+                    keyMatchCounter: _fodictBaseDir == null
                         ? null
                         : (candidates) => _fodictService.countKeyMatches(
                             _fodictBaseDir!,

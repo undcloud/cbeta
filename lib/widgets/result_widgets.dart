@@ -55,8 +55,6 @@ class SearchField extends StatelessWidget {
     required this.recentSearches,
     required this.onSearch,
     required this.onClear,
-    required this.aiMode,
-    required this.onToggleAiMode,
     this.onSelectionChanged,
     this.keyMatchCounter,
     this.countScope,
@@ -67,8 +65,6 @@ class SearchField extends StatelessWidget {
   final TextEditingController controller;
   final ValueChanged<SearchSelection> onSearch;
   final VoidCallback onClear;
-  final bool aiMode;
-  final VoidCallback onToggleAiMode;
   final ValueChanged<SearchSelection?>? onSelectionChanged;
   final KeyMatchCounter? keyMatchCounter;
   final String? countScope;
@@ -101,7 +97,7 @@ class SearchField extends StatelessWidget {
               builder: (context, _) => SearchInput(
                 controller: controller,
                 recentSearches: recentSearches,
-                showCandidates: !aiMode,
+                showCandidates: true,
                 onSearch: onSearch,
                 onSelectionChanged: onSelectionChanged,
                 keyMatchCounter: keyMatchCounter,
@@ -126,57 +122,6 @@ class SearchField extends StatelessWidget {
                     onPressed: onClear,
                     icon: const Icon(Icons.close_rounded),
                   ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Tooltip(
-              message: displayText(
-                aiMode ? 'AI 模式：開啟（語意搜尋）' : 'AI 模式：關閉',
-                context,
-              ),
-              child: InkWell(
-                onTap: onToggleAiMode,
-                borderRadius: BorderRadius.circular(20),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: aiMode
-                        ? const Color(0xFF176B67)
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: aiMode
-                          ? const Color(0xFF176B67)
-                          : const Color(0xFFC9BEAA),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.auto_awesome_rounded,
-                        size: 16,
-                        color: aiMode ? Colors.white : const Color(0xFF176B67),
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        'AI',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: aiMode
-                              ? Colors.white
-                              : const Color(0xFF52615C),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
           ),
           Padding(
             padding: const EdgeInsets.all(5),

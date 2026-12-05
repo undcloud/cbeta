@@ -16,9 +16,11 @@ App 主页 `ScriptureSearchPage`（类名沿用历史，实为首页状态机）
 - 离线搜索：`search/passage_resolver.dart` 的 `searchOfflineCatalog` /
   `searchLocalCatalog` 扫本地经卷；
 - Goto：仅首页判断，`resolveGotoPassage` 解析行号后直接开阅读器；
-- 入口跳转：AI `ai/ai_search_page.dart`、经目/作译者
+- 入口跳转：经目/作译者
   `work_picker/work_picker_page.dart`（`showWorkPicker`）、
   词典头 `dictionary/dictionary_sticky_headers.dart`；
+  AI 語意搜尋入口（首頁搜尋框的 AI 切換按鈕）已因線上 API 失效而移除，
+  `ai/ai_search_page.dart` 模組保留但暫無入口；
   注意「全文搜索」现行实现就是首页本身，`search/full_text_search_page.dart`
   为未被引用的旧页面（见 `lib/search/feature_logic.md`）；
 - 书签与最近阅读：`reader/reader_store.dart` 的 `loadBookmarks` /
