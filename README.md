@@ -50,10 +50,29 @@ https://cbeta.org/downloads
 - 开源项目：https://gitee.com/undclouds/cbeta
 - 微信联系：undcloud
 
+品牌图标（大象 logo）不随仓库分发。新克隆后先运行：
+
+```bash
+python3 tool/image_tools/generate_placeholder_icons.py
+```
+
+生成占位图标（白底灰块）后即可正常 `flutter build` / `flutter test`。
+发布前用本地源图运行 `tool/image_tools/generate_app_icons.py` 覆盖为品牌图标，
+并用 `generate_placeholder_icons.py --check` 确认没有占位图残留；
+下载二维码用 `generate_download_qr.py` 生成。
+
 ## 授权
 
 本项目采用 GNU General Public License v3.0（GPL-3.0）
 
 Copyright (C) 2026 undcloud
+
+**品牌图形素材不在 GPL 授权范围内**，保留所有权利，未经书面许可不得复制、
+分发或另作他用，包括：大象 App 图标及其全部衍生（`assets/app_icon.png`、
+`android/.../mipmap-*/ic_launcher*.png`、`web/` 下的图标）与生成的下载二维码
+（`docs/download_qr.*`）。仓库仅保留生成脚本
+（`tool/image_tools/generate_app_icons.py`、`generate_download_qr.py`、
+`generate_placeholder_icons.py`），源图、品牌图标成品与二维码成品不随仓库分发；
+仓库内可构建性由占位图标脚本保证。
 
 第三方数据（CBETA 经文、字体等）遵循各自原有的授权条款。

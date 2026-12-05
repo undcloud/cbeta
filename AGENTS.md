@@ -28,6 +28,10 @@
   前先讀 `test/html_conflict_cases.md`：線上 `/stable/juans` 與離線 ZIP 標記不等價，
   歷次「修 A 壞 B」的樣本都登記在該檔，改完照它的第 3 節批量驗證並補新案例。
 - 資產：`assets/`，其中簡繁表與詞組表很大，**不要整份讀取**。
+- 品牌圖標（大象 logo／`app_icon.png`／mipmap／web icons）與下載二维码
+  **不入库**（見 `.gitignore`）；新克隆若缺這些檔導致構建失敗，跑
+  `python3 tool/image_tools/generate_placeholder_icons.py` 生成占位圖標即可；
+  發版護欄：`generate_placeholder_icons.py --check`。不要把它們重新 `git add`。
 
 ## 常用命令
 

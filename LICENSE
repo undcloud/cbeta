@@ -1,4 +1,31 @@
-                    GNU GENERAL PUBLIC LICENSE
+                    # Licensing note for the "学佛 / Fodian" project
+
+The GNU General Public License v3.0 text reproduced below applies to the
+**source code** of this project.
+
+The following **brand assets are NOT licensed under the GPL** and remain
+"all rights reserved" by the author (undcloud), and may not be copied,
+redistributed, or reused without prior written permission:
+
+- The elephant application logo and every derivative of it, including
+  `assets/app_icon.png`, the Android launcher icons under
+  `android/app/src/main/res/mipmap-*/`, and the web icons under `web/`.
+- The generated download QR code (`docs/download_qr.png` / `.svg`).
+
+Third-party data (CBETA scriptures, CBETA fonts, dictionary files, etc.)
+remains under its own original licenses and is likewise not covered by the
+GPL grant above.
+
+To rebuild the brand assets from a local, unredistributed source image, run
+`tool/image_tools/generate_app_icons.py` and
+`tool/image_tools/generate_download_qr.py`. For a build without the brand
+artwork (e.g. a fresh clone), run
+`tool/image_tools/generate_placeholder_icons.py` to generate generic
+placeholder icons; `--check` verifies no placeholder remains before a release.
+
+---
+
+GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
 
  Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>

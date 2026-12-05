@@ -60,10 +60,30 @@ tool/cbeta_all/
 tool/cbeta_html/
 tool/cbeta_transfer/
 
-# Local icon preprocessing tooling and source images
-tool/image_tools/
+# Icon/QR generation: track only the generate_*.py scripts. The elephant logo
+# is brand artwork and is not for redistribution; every derived icon binary
+# (below) is generated locally. Fresh clone: run
+#   python3 tool/image_tools/generate_placeholder_icons.py
+# to create buildable placeholders, then generate_app_icons.py (private source
+# image) before release. generate_placeholder_icons.py --check guards releases.
+tool/image_tools/*
+!tool/image_tools/generate_app_icons.py
+!tool/image_tools/generate_download_qr.py
+!tool/image_tools/generate_placeholder_icons.py
 assets/cbeta_catalog
 /cbeta-fodict/
+
+# Generated app icons (brand artwork / placeholders, rebuild with the scripts above)
+android/app/src/main/res/mipmap-*/ic_launcher.png
+android/app/src/main/res/mipmap-*/ic_launcher_foreground.png
+assets/app_icon.png
+web/favicon.png
+web/icons/
+
+# Download QR embeds the brand logo; not redistributed in source. Regenerate
+# locally with tool/image_tools/generate_download_qr.py when publishing.
+docs/download_qr.png
+docs/download_qr.svg
 
 # Server runtime data: mirror ZIP, stats DB, feedback (may contain contacts)
 /server/*.zip
