@@ -41,6 +41,7 @@ flutter:
         - asset: assets/fonts/Ranjana.ttf
   assets:
     - assets/app_icon.png
+    - assets/download_qr.png
     - assets/cbetaonline.png
     - assets/certs/twca_cyber_root_ca_g3.pem
     - assets/hanzi_simplified_to_traditional.json

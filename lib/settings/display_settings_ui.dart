@@ -5,6 +5,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../download/download_manager.dart';
 import '../settings/display_settings.dart';
 import '../about/about_dialog.dart';
+import '../about/app_share.dart';
 import '../app_update/app_update.dart';
 import '../download/download_status_ui.dart';
 import '../widgets/display_text.dart';
@@ -211,6 +212,12 @@ class _DisplaySettingsPanel extends StatelessWidget {
                     onTap: () => showOfflineDataManager(context),
                   ),
                   const Divider(),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('分享 App'),
+                    trailing: const Icon(Icons.share_rounded),
+                    onTap: () => unawaited(shareAppFromSettings(context)),
+                  ),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('關於我們'),

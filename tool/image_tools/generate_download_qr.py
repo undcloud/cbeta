@@ -10,6 +10,8 @@
 输出:
     docs/download_qr.png   位图，发行页／宣传图用（扫码器兼容性最好）
     docs/download_qr.svg   矢量，中心图标以 base64 <image> 内嵌
+    assets/download_qr.png App 内「分享 App」弹窗用的同一张图
+                           （不入库，見 .gitignore；缺檔時 App 顯示白塊）
 
 要点（改这里之前先读）:
   * 纠错等级固定 H（约 30% 可恢复）。中心衬底+图标盖掉的面积只有 ~7%，
@@ -45,6 +47,8 @@ DEFAULT_DATA = (
 DEFAULT_ICON = ROOT / "assets" / "app_icon.png"
 DEFAULT_PNG = ROOT / "docs" / "download_qr.png"
 DEFAULT_SVG = ROOT / "docs" / "download_qr.svg"
+# App 內「分享 App」彈窗用的同一張圖（Image.asset），與 docs 版內容一致。
+DEFAULT_ASSET = ROOT / "assets" / "download_qr.png"
 
 # 静区按模块数计。整张图必须落在模块网格上（边长 = 网格数 × 整数），
 # 否则缩图时模块边缘会被插值糊掉，实测 240–256px 就扫不出来。
@@ -224,6 +228,12 @@ def main() -> int:
     parser.add_argument("--icon", type=Path, default=DEFAULT_ICON)
     parser.add_argument("--png", type=Path, default=DEFAULT_PNG)
     parser.add_argument("--svg", type=Path, default=DEFAULT_SVG)
+    parser.add_argument(
+        "--asset",
+        type=Path,
+        default=DEFAULT_ASSET,
+        help="App 內 Image.asset 用的同一張圖",
+    )
     parser.add_argument("--pixels", type=int, default=912)
     parser.add_argument(
         "--check",
@@ -248,12 +258,16 @@ def main() -> int:
     pixels = grid * module_px
 
     args.png.parent.mkdir(parents=True, exist_ok=True)
-    render_png(qr, module_px).save(args.png)
+    image = render_png(qr, module_px)
+    image.save(args.png)
     args.svg.write_text(
         render_svg(qr, load_icon(ICON_PATH), pixels), encoding="utf-8"
     )
+    args.asset.parent.mkdir(parents=True, exist_ok=True)
+    image.save(args.asset)
     print(f"写出 {args.png}（{pixels}×{pixels}，每模块 {module_px}px）")
     print(f"写出 {args.svg}")
+    print(f"写出 {args.asset}")
 
     if args.check:
         check(args.png, args.data)

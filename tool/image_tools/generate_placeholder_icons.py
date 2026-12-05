@@ -56,6 +56,9 @@ def targets(root: Path) -> dict[Path, int]:
     for directory, size in ADAPTIVE_SIZES.items():
         out[res / directory / "ic_launcher_foreground.png"] = size
     out[root / "assets/app_icon.png"] = 256
+    # 分享彈窗的下載二維碼（pubspec 已宣告，缺檔會斷構建）。
+    # 佔位版是白底灰塊；真碼用 generate_download_qr.py 生成（含大象圖標）。
+    out[root / "assets/download_qr.png"] = 240
     out[root / "web/favicon.png"] = 32
     for name, size in (
         ("Icon-192.png", 192),

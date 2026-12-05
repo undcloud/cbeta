@@ -10,7 +10,7 @@
 
 - `showDisplaySettings(context)`：打开设定弹层（`DisplaySettingsPanel`），
   内含字号、經文字型（楷體/宋體/黑體/Siddam 开关联动）、背景颜色、
-  簡繁顯示、夜間模式、自動更新等；「關於」也从这里进入；
+  簡繁顯示、夜間模式、自動更新等；「分享 App」与「關於」也从这里进入；
 - `updateDisplaySetting(update)`：包一层 SharedPreferences 写失败 SnackBar；
 - `ScriptDisplayScope`：`InheritedNotifier<ScriptureDisplaySettings>`，
   `dependOn(context)` 让自定义 `Text` 等组件订阅设定变化；
@@ -21,6 +21,9 @@
   「目前已是最新版本」或「检查更新失败」。自动提示被取消后，这里仍可手动检查/更新，
   手动更新成功一次会恢复启动自动提示；
 - `AppVersionLabel`：弹层底部当前版本（`package_info_plus`）。
+- 「分享 App」列（在「離線資料管理」与「關於我們」之间）：点击调
+  `about/app_share.dart` 的 `shareAppFromSettings(context)`，复制推荐文案并弹出
+  下载二维码弹窗（静态图 `assets/download_qr.png`，可再一键分享到微信等）。
 
 ## 注意
 
