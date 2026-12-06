@@ -105,6 +105,16 @@
   （如 `[6][6]`）以及后续格的位移多算；
 - `scriptureTextStyle`：依 `ScriptureDisplaySettings` 生成正文样式。
 - 已知限制：偈頌以 WidgetSpan 呈现，不套 Siddam/Ranjana 字体。
+- 插圖（`<img class="graphic">`）：純圖片行的 `text` 在解析階段被清成空字串
+  （只剩 `<p>` 收尾換行時），使 `images.isNotEmpty && text.isEmpty` 的
+  「純圖片行」判定在分塊、widget-only 位移、來源位移補換行三處一致命中；
+  該換行仍由 `scriptureSourceAdvance` 補出，layout 與 source 位移逐字對齊，
+  關鍵字跳轉不受圖片影響（每張圖在 layout 純文字佔 1 個 `\uFFFC` placeholder）。
+  渲染走 `lib/widgets/scripture_figure_image.dart`：線上圖（GitHub raw，
+  App 直連常被擋）先試 jsDelivr 鏡像再退回原址；離線 ZIP 的圖是
+  `data:image/...;base64` 內嵌（`Image.network` 不認 `data` scheme），解 base64
+  後走 `Image.memory`；兩者都帶 `cacheWidth`（顯示寬×dpr）縮小解碼，避免整卷
+  掃描圖把 `ImageCache` 撐爆。
 
 ## reader_citations.dart
 

@@ -7,6 +7,7 @@ import '../scripture/source_text.dart';
 import '../search/conversion.dart';
 import '../settings/display_settings.dart';
 import '../widgets/display_text.dart';
+import '../widgets/scripture_figure_image.dart';
 
 TextStyle scriptureTextStyle(ScriptureDisplaySettings settings) {
   final fallbackFamilies = switch (settings.fontFamily) {
@@ -1297,33 +1298,10 @@ TextSpan interactivePassageText(
             alignment: PlaceholderAlignment.middle,
             child: SizedBox(
               width: width,
-              child: Image.network(
-                image.source,
-                width: width,
-                fit: BoxFit.contain,
-                semanticLabel: image.alt.isEmpty ? null : image.alt,
-                loadingBuilder: (context, child, progress) => progress == null
-                    ? child
-                    : SizedBox(
-                        height: 180,
-                        child: Center(
-                          child: CircularProgressIndicator(
-                            value: progress.expectedTotalBytes == null
-                                ? null
-                                : progress.cumulativeBytesLoaded /
-                                      progress.expectedTotalBytes!,
-                          ),
-                        ),
-                      ),
-                errorBuilder: (context, error, stackTrace) => Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Text(
-                    '圖片載入失敗${image.alt.isEmpty ? '' : '：${image.alt}'}',
-                    style: scriptureTextStyle(settings),
-                    textAlign: TextAlign.center,
-                  ),
-                ),
-              ),
+              // 離線卷的圖是 data URI（`Image.network` 不認得 `data` scheme），
+              // 線上卷的圖在 GitHub raw（App 端直連常被擋）；由
+              // `ScriptureFigureImage` 分流處理並按顯示寬度縮小解碼。
+              child: ScriptureFigureImage(image: image, width: width),
             ),
           ),
         );

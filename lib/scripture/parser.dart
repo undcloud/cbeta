@@ -159,10 +159,17 @@ List<ScriptureLine> _parseScriptureHtmlImpl(String source) {
       final leadingMatch = _leadingSpacePattern.firstMatch(rawText);
       final leadingWhitespace = leadingMatch?.end ?? 0;
       final trailingMatch = _trailingSpacePattern.firstMatch(rawText);
-      final trimmedText = rawText.substring(
+      var trimmedText = rawText.substring(
         leadingWhitespace,
         trailingMatch?.start ?? rawText.length,
       );
+      // 純圖片行常只剩 `<p>` 收尾的排版換行（`\n` 不在前導／尾隨空白
+      // 正則的範圍內）。把它清成空字串，下游 `text.isEmpty` 的「純圖片行」
+      // 判定（分塊、widget-only 位移、來源位移補換行）才會命中；
+      // 該換行在來源文字中仍由 `scriptureSourceAdvance` 補出，位移不變。
+      if (images.isNotEmpty && trimmedText.trim().isEmpty) {
+        trimmedText = '';
+      }
       lines.add(
         ScriptureLine(
           text: trimmedText,
@@ -277,7 +284,14 @@ List<ScriptureLine> _parseScriptureHtmlImpl(String source) {
       return;
     }
     if (node is html_dom.Element && node.localName == 'img') {
-      final source = node.attributes['src']?.trim() ?? '';
+      // 離線 ZIP 把圖檔內嵌成 `data:image/...;base64,...`，CBETA 的 base64 串
+      // 每 76 字元就折行，字串內含換行空白；不先清掉這些空白，`Uri.tryParse`
+      // 會回傳 null，整張圖在解析階段就被丟掉（B0198 離線卷 49 張圖全不見）。
+      // 正常 http(s) URL 內不含空白，一律清空白對兩端都安全。
+      final source = (node.attributes['src'] ?? '').replaceAll(
+        _whitespacePattern,
+        '',
+      );
       if (source.isNotEmpty) {
         final uri = Uri.tryParse(source);
         if (uri != null) {

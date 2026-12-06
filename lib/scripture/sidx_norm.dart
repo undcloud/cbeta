@@ -18,7 +18,9 @@ import 'dart:typed_data';
 
 const int sidxFormatVersion = 1;
 // v2: 卷題納入索引（正文次級標題）。
-const int sidxNormVersion = 2;
+// v3: 純圖片行開始進解析（離線卷的 data URI 圖不再被丟棄），
+//     含圖經卷會多出圖片行，其後的來源位移整體後移，舊 `.sidx` 作廢。
+const int sidxNormVersion = 3;
 
 /// 正規化實際套用過的步驟，寫進索引標頭；與標頭不符就要重建。
 const int sidxFlagDropWhitespace = 0x01;

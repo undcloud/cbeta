@@ -205,9 +205,23 @@ curl -s -o T0152.zip "https://cbdata.dila.edu.tw/stable/download/html/T0152.html
 - 實測：解析會產出 `text=''` 的行（例如 T0152 離線卷第 4 行、線上卷多處），它們仍進 `lineStarts`／`buildScriptureTextLayout`，會拿一個空區塊。
 - 前導 `No. 152` 行：正文要顯示（淡色小字），但索引要排除（`_leadingNumberPattern` + `!seenVolumeTitle`），否則 `cf.` 引用會污染正文結果。
 
-### C-14 表格／圖片（**本樣本集尚未涵蓋**）
+### C-14 表格／圖片
 - 現況：`tableCellText()` **不會**跳過 `noteAnchor` 子節點文字 → 若離線表格內也有 `<a…>[n]</a>`，會與渲染端插入的標記疊成 `[n][n]`。
 - 待辦：T0001／T0152 兩卷內 `<table>`／`<tr>`／`bip-table` 都是 0 筆，需另取一部帶表格的經（儀軌類）補一張 C-14，並同時存線上／離線兩份。
+- 圖片（B0198《博伽梵歌》實測，兩邊都要留圖）：
+  - 線上 `/stable/juans`：`<div class="div-figure"><span class='lineInfo' …><img src="https://raw.githubusercontent.com/cbeta-git/CBR2X-figures/master/B/B36pg019_01.gif" class="graphic" /></div>`（49 張）。
+    `lb` 在 div **之間**，圖片行帶一個 `</div>` 後的 `\n` 文字節點。
+  - 離線 ZIP：同位置是 `<img src="data:image/gif;base64,…">` 內嵌圖（宣告 gif、实际多為 JPEG），
+    **base64 每 76 字元折行**；`Uri.tryParse` 對含換行的字串回傳 null → 解析器曾整批丟圖（imageLines=0）。
+    現況：img 分支先把 src 清空白再 parse，data URI 保留；`flushLine` 把純圖片行只剩排版的
+    `\n` 清成 `text=''`，讓 `images.isNotEmpty && text.isEmpty` 在三處判定一致。
+  - 位移守則：每張圖在 layout 佔 1 個 `\uFFFC`；來源端由 `scriptureSourceAdvance` 補 1 個 `\n`。
+    線上改前後位移逐字相同（text '\n'→'' 但 advance 恆 1）；**離線**舊索引沒有這個 +1，
+    所以 `sidxNormVersion` 升到 3 觸發重建。驗證：B0198 卷1 兩邊 `imageLines=49`、
+    `placeholders−images` 差值一致、圖片行 `layoutEditableOffsetForSource(lineSourceStart) == lineStart`。
+  - 渲染守則：data URI 必須 `Image.memory`（dart:io HttpClient 不認 `data` scheme），
+    GitHub raw 圖先試 jsDelivr 鏡像；兩者都要 `cacheWidth`（寬×dpr）縮小解碼，
+    否則一卷幾十張 673×896 掃描圖會撐爆 ImageCache（閱讀器 debug 的 `imgMB` 可觀察）。
 
 ### C-15 偈頌與悉曇字體的已知限制
 - 偈頌以 `WidgetSpan`/純文字拼接呈現，**不套** Siddam/Ranjana 字體（`lib/reader/feature_logic.md` 記為已知限制）；表格內文字也不進純文字位移系統，改用 `highlightedWidget` 字串比對高亮。
