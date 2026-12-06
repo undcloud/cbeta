@@ -3569,23 +3569,27 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
     // Work 列表，每个 work 使用 sticky header
     // 篩選面板放在統計列之後、清單之前。面板預設收起，收起時只畫一列標題
-    // （`_facetDataFor` 直接回舊值、不掃表）；只有展開後才做一次 O(n) 統計。
+    // （`_facetDataFor` 直接回舊值、不掃表）；只有展開後才算統計。
     //
-    // 出現條件：已分組**至少兩部**作品，或已有套用的篩選（後者是為了讓
-    // 「篩出 0～1 部」時仍有「清除篩選」的入口，不然使用者會被鎖死在空結果）。
-    // 只有一部時篩選沒有意義，而多這一列標題會把唯一一張卡片推出捲動快取區
-    // （測試 600px 畫面實測），得不償失。
-    //
-    // 聯網點選＝暫存選取，按「套用篩選」才重發帶欄位參數的請求做**全域**
-    // 服務端過濾（見 _onFacetApplyPressed/_applyFacetSelection）；
-    // 離線點選＝本地過濾（結果列表不變，只換渲染用的視圖）。
+    // 出現條件：
+    // - **聯網**：首搜的 `facet=1` 一回來就顯示——哪怕目前只載入了 1 部作品。
+    //   （真機案例：搜「一」首頁 20 行全是 T0001 的 20 卷，分組後只剩 1 組，
+    //   舊的 `length>1` 門檻讓按鈕不出現、要滑著「載入更多」凑够两部才有；
+    //   但聯網套用是服務端全域重查，候選與計數都是全域的，1 組也有意義。）
+    //   facet 尚未回來／失敗時退回舊門檻（本地近似值只有 1 組時篩選無意義）。
+    // - **離線**：候選與過濾都是本地資料，只有 1 部時篩選沒有意義，維持
+    //   `length>1`；多一列標題也會把唯一卡片推出捲動快取區（測試 600px 實測）。
+    // - 兩者共通：已有套用的篩選時總是要顯示（篩成 0～1 部仍要有清除入口）。
     final groupedAll = _groupedSearchResults();
     // 已套用（聯網）／已生效（離線）的篩選可能把結果壓到 0～1 部，這時仍要
     // 顯示面板，才有「清除／重新套用」的入口。
     final hasAppliedFilter = offlineSearchActive
         ? _facetSelection.isNotEmpty
         : _appliedFacetSelection.isNotEmpty;
-    final showFacetPanel = groupedAll.length > 1 || hasAppliedFilter;
+    // 聯網首搜的 facet=1 已回來（全域候選與計數就緒），一部作品也值得顯示。
+    final hasGlobalFacet = !offlineSearchActive && _serverFacet != null;
+    final showFacetPanel =
+        hasAppliedFilter || hasGlobalFacet || groupedAll.length > 1;
     // 這個呼叫有副作用：展開時重算並快取 `_facetData`（收起時直接回舊值）。
     _facetDataFor(groupedAll);
     if (showFacetPanel) {
