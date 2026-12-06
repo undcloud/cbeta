@@ -258,7 +258,16 @@ class Work:
 
 def work_file(work: Work) -> str:
     vol = work.vol.split("..")[0] if work.vol else ""
-    return f"{vol}n{work.n[1:]}"
+    # 經號是作品編號去掉「藏別前綴」後的剩下部分。藏別以 CANONS 最長匹配為準：
+    # 只切一個字元會把藏別末字重複貼到 n 之後（YP0026→YP20nP0026），下游引文／
+    # Goto 都解析不出；切掉整段連續大寫又會誤傷 J 系列（JA001 的藏別是 J、
+    # 經號是 A001，正確形態 J01nA001，xml-p5 即 J01nA042.xml 這類檔名）。
+    canon = max(
+        (c for c in CANONS if work.n.startswith(c)),
+        key=len,
+        default=work.n[:1],
+    )
+    return f"{vol}n{work.n[len(canon):]}"
 
 
 def normalize_juan(value: object) -> int:

@@ -8,6 +8,7 @@ import '../search/conversion.dart';
 import '../settings/display_settings.dart';
 import '../widgets/display_text.dart';
 import '../widgets/scripture_figure_image.dart';
+import '../common/cbeta_linehead.dart';
 
 TextStyle scriptureTextStyle(ScriptureDisplaySettings settings) {
   final fallbackFamilies = switch (settings.fontFamily) {
@@ -464,11 +465,14 @@ resolveSearchTargetOffset(
   const empty = (offset: 0, lineStart: 0, sourceOffset: null, snippet: '');
   final source = buildScriptureSearchSource(lines);
   final storedOffset = passage.sourceOffset;
+  // 舊書籤／舊離線索引可能仍是 `YP20nP0026_p…` 這種重複藏別字母的行號，
+  // 而重新解析出的行號已是 `YP20n0026_p…`；比對前先正規化，否則跳轉會消失。
+  final passageLinehead = canonicalCbetaFilePrefix(passage.linehead ?? '');
   // 最近閱讀／書籤的 linehead 在離線壓縮檔可能只標到段首，存檔位移比它精確；
   // 但位移与 snippet 都失效時要退回行號，不能把讀者帶到別處。
   final lineheadExists =
-      passage.linehead != null &&
-      lines.any((line) => line.linehead == passage.linehead);
+      passageLinehead.isNotEmpty &&
+      lines.any((line) => line.linehead == passageLinehead);
   final canUseStoredOffset =
       storedOffset != null &&
       (!archiveAnchor || passage.snippet.isNotEmpty || !lineheadExists);
@@ -499,7 +503,7 @@ resolveSearchTargetOffset(
     }
   }
 
-  final linehead = passage.linehead;
+  final linehead = passageLinehead.isEmpty ? null : passageLinehead;
   if (linehead == null) return empty;
   final index = lines.indexWhere((line) => line.linehead == linehead);
   if (index < 0) {
@@ -652,8 +656,8 @@ int? _resolveArchiveAnchorTarget(
   ScripturePassage passage,
   String query,
 ) {
-  final linehead = passage.linehead;
-  if (linehead == null || bodyLines.isEmpty) return null;
+  final linehead = canonicalCbetaFilePrefix(passage.linehead ?? '');
+  if (linehead.isEmpty || bodyLines.isEmpty) return null;
   final split = linehead.lastIndexOf('_p');
   if (split <= 0) return null;
   final prefix = linehead.substring(0, split);

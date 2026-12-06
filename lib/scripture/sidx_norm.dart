@@ -20,7 +20,10 @@ const int sidxFormatVersion = 1;
 // v2: 卷題納入索引（正文次級標題）。
 // v3: 純圖片行開始進解析（離線卷的 data URI 圖不再被丟棄），
 //     含圖經卷會多出圖片行，其後的來源位移整體後移，舊 `.sidx` 作廢。
-const int sidxNormVersion = 3;
+// v4: 行錨點前綴正規化（`YP20nP0026`→`YP20n0026`，見 common/cbeta_linehead.dart）。
+//     欄位內容與位移不變，但行號池存的是字串，舊檔的畸形前綴會一路帶進
+//     搜尋結果與引文，必須重建。
+const int sidxNormVersion = 4;
 
 /// 正規化實際套用過的步驟，寫進索引標頭；與標頭不符就要重建。
 const int sidxFlagDropWhitespace = 0x01;

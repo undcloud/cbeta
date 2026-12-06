@@ -8,17 +8,27 @@ String extractCbetaGotoQuery(String input) {
 }
 
 String normalizeCbetaGotoLinehead(String input) {
+  // 經號允許字母前綴／尾綴（`A001`、`0128a`、`a001`），與 citationLineheadPattern
+  // 及 CBReader2X `_parser_linehead` 的 `[AB]?\d{3,4}[a-z]?` 對齊。
   final linehead = RegExp(
-    r'\b([A-Z]+\d{1,3})\s*,?\s*no\.?\s*(\d+[A-Z]?)\s*,?\s*p{1,2}\.?\s*([a-z]?)(\d{1,4})([a-z])(\d{1,2})',
+    r'\b([A-Z]+\d{1,3})\s*,?\s*no\.?\s*([A-Za-z]*\d+[A-Za-z]?)\s*,?\s*'
+    r'p{1,2}\.?\s*([a-z]?)(\d{1,4})([a-z])(\d{1,2})',
     caseSensitive: false,
   ).firstMatch(input);
   if (linehead == null) return input.trim();
-  // 經號可能是 `1509A` 這類「數字＋別本字母」，補零只能補在數字段，
-  // 否則 `3A` 會被補成 `003A` 而不是 `0003A`。
-  final sutra = linehead.group(2)!.toUpperCase();
-  final digits = RegExp(r'^\d+').matchAsPrefix(sutra)!.group(0)!;
+  // 經號可能是：
+  //   - 純數字：`3` → `0003`（補到 4 位）
+  //   - 數字＋別本尾字母：`3A` → `0003A`、`128a` → `0128a`（數字段補到 4 位）
+  //   - 字母＋3 位數字（J 藏）：`A001` → `A001`（數字段補到 **3** 位）
+  //   - 字母＋3 位數字（小寫前綴）：`a001` → `a001`
+  // 補到 4 位會把 `A001` 變 `A0001`，補零位數必須看字母在前還是在後。
+  final sutra = linehead.group(2)!;
+  final digitsMatch = RegExp(r'\d+').firstMatch(sutra)!;
+  final digits = digitsMatch.group(0)!;
+  final hasLetterPrefix = digitsMatch.start > 0;
+  final width = hasLetterPrefix ? 3 : 4;
   return '${linehead.group(1)!.toUpperCase()}n'
-      '${digits.padLeft(4, '0')}${sutra.substring(digits.length)}_p'
+      '${sutra.replaceRange(digitsMatch.start, digitsMatch.end, digits.padLeft(width, '0'))}_p'
       '${linehead.group(3)!.toLowerCase()}'
       '${linehead.group(4)!.padLeft(linehead.group(3)!.isEmpty ? 4 : 3, '0')}'
       '${linehead.group(5)!.toLowerCase()}'
@@ -27,7 +37,8 @@ String normalizeCbetaGotoLinehead(String input) {
 
 bool isCbetaGotoExpression(String input) {
   final candidate = normalizeCbetaGotoLinehead(extractCbetaGotoQuery(input));
+  // 與 citationLineheadPattern 的經號段一致：允許字母前後綴。
   return RegExp(
-    r'^[A-Z]+\d{1,3}n\d{4}[A-Z]?_p[a-z]?\d{3,4}[a-z]\d{2}$',
+    r'^[A-Z]+\d{1,3}n[A-Za-z]*\d{4}[A-Za-z]?_p[a-z]?\d{3,4}[a-z]\d{2}$',
   ).hasMatch(candidate);
 }

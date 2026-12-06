@@ -310,6 +310,83 @@ curl -s -o T0152.zip "https://cbdata.dila.edu.tw/stable/download/html/T0152.html
   `dumpsys meminfo` 的 Native Heap 隨卷數一路上升。改這裡不要只按 class 名稱前綴判斷，
   也不要把沒有 class 的 span 一起拿掉。
 
+### C-19 離線錨點前綴重複藏別字母（YP0026 引文只剩 `(CBETA 2026.R1)`）
+《成唯識論講記（一）》YP0026 卷1 p.47a14（離線 `download/html/YP0026.html.zip`）—
+舊版 `assets/cbeta_catalog/work_files.json` 給 `YP0026` 的前綴是 **`YP20nP0026`**
+（正確是 `YP20n0026`；CBETA `xml-p5` 檔名、`/stable/works/toc` 的 `file`、
+`/stable/lines` 的 `linehead` 都是 `YP20n0026`）。
+- 由來：`tool/crawl_cbeta_catalog.py` 的 `work_file()` 用 `f"{vol}n{work.n[1:]}"`
+  推經號，只切掉**一個**字元。單字母藏別（T/J/I）剛好對，多字母藏別（YP/GA/ZW/CC/
+  TX/LC/GB/ZS）會把藏別末字重複貼到 `n` 之後，共 **322 部**。
+- 症狀：`normalizeArchiveHtml(raw, "YP20nP0026")` 產出 `id="YP20nP0026_p0047a14"`，
+  `citationLineheadPattern`（`^([A-Z]+\d+)n(\d+[A-Z]?)...`）要求 `n` 後面直接是數字，
+  解析回 null → `_citationLocation` 回 null → `formatSelectedPassageForCopy` 整段退回
+  只有 `(CBETA 2026.R1)`，卷號／經號／頁碼全丟（使用者回報現象）。同一形態也會讓
+  Goto／搜尋跳轉的本地錨點前綴和線上 API 給的前綴對不上。
+- 修法（三層，缺一就會在別處復發）：
+  1. `tool/crawl_cbeta_catalog.py::work_file()`：藏別改用 **CANONS 最長前綴匹配**，
+     切掉整段藏別字母。注意 J 系列的 `JA001`/`JB001` 藏別是單字母 `J`、經號是
+     `A001`/`B001`，正確形態 `J01nA001`，**不能**按「切掉連續大寫」處理。
+  2. `lib/common/cbeta_linehead.dart::canonicalCbetaFilePrefix()`：只在
+     「`n` 之後第一個字母 == 藏別最後一個字母，且藏別≥2 字母」時去掉那個字母。
+     這條件正好把 `YP20nP0026`→`YP20n0026` 修好，同時放過合法的
+     `J01nA001`（藏別 `J` 只 1 字母）、`T02n0128a`（`n` 後是數字）、`I00na001`（小寫）。
+     用在 `catalog_cache.dart`（載入 `work_files.json`／`AllWorksEntry.file` 時正規化，
+     覆蓋舊 asset 與舊下載經目）與 `parser.dart` 的 `lb` 分支（覆蓋已下載的離線卷）。
+  3. `reader_citations.dart::_citationLocation`／`_loadSectionTitle`：對傳入 linehead
+     再正規化一次，覆蓋舊書籤／舊 `.sidx` 行號池裡殘留的畸形字串。
+- `sidxNormVersion` 3→4：`lineheadAt()` 回的是解析時的字串，舊索引存了 `YP20nP0026_p…`，
+  搜尋結果的 `passage.linehead` 會一路帶進引文與 Goto，必須重建。位移與欄位內容不變，
+  重建只是刷新字串。
+- ⚠️ 陷阱：**不能**在 `normalizeArchiveHtml()` 用 `work_files.json` 之外的來源推前綴，
+  也不能把 `canonicalCbetaFilePrefix` 寫成「切掉 `n` 後第一個大寫字母」——
+  那樣會把 `J01nA001` 弄成 `J01n001`、`T02n0128a` 不動但 `GA000nAa001` 弄成 `GA000na001`
+  以外的形態。判準必須同時要求「藏別≥2 字母」與「該字母 == 藏別末字」。
+- 驗證（真資料）：`/tmp/yp/YP0026_001.html` 過 `normalizeArchiveHtml(raw,'YP20nP0026')`
+  → `parseScriptureHtml()` 得 `linehead='YP20n0026_p0047a14'`，引文含
+  `(CBETA 2026.R1, YP20, no. 0026, p. 47a14)`；`dart analyze` 乾淨；
+  `flutter test test/widget_test.dart --name citation`、`test/catalog_cache_test.dart`、
+  `test/sidx_test.dart`、`test/scripture_render_test.dart` 全過。
+
+### C-20 經號帶字母（`J01nA001`、`T02n0128a`、`ZW01na001`）引文沒有卷號頁碼
+CBETA 官方 `/stable/lines` 與 `/stable/juans` 的行錨點實測：
+```text
+J01nA001_p0001a01     （J 藏，經號 A001；xml-p5 檔名 J01nA042.xml）
+T02n0128a_p0835c13    （別本，經號 0128a）
+ZW01na001_p0001a01    （小寫前綴 a001）→ /stable/lines 實測 num_found=1
+GA000na001_p0001a01   （同上）
+I00na001_p0001a01     （同上）
+```
+- 症狀：這 852 部（JA 161、JB 497、ZWa 73、GAa/GBa/Ia 各 1、`T…a` 別本 114 等）
+  複製引文時整段只剩 `(CBETA 2026.R1)`，卷號／經號／頁碼全丟；貼回 Goto 也還原不回去。
+- 根因（**不是 CBETA 限制，是 App 自己的正則寫窄了**）：
+  `citationLineheadPattern` 原為 `n(\d+[A-Z]?)`，要求 `n` 後必須是數字、
+  且只允許尾**大寫**字母；`normalizeCbetaGotoLinehead` 同樣是 `\d+[A-Z]?`，
+  而且會 `.toUpperCase()` 把 `0128a` 改成 `0128A`。
+  對照官方 `CBReader2X/Bookcase/CBETA/cbreader.js:822`：
+  ```js
+  /([A-Z]+\d{2,3})n([AB]?\d{3,4}[a-z]?)_?p([a-z]?\d{3,4})([a-z])(\d\d)/gi
+  ```
+  `n` 後允許 `[AB]?` 前綴與 `[a-z]?` 小寫尾綴——官方本來就支援，全 5513 部都能解析。
+- 修法（2026-12）：
+  1. `text_patterns.dart`：經號段抽成 `_numberWithLetters = [A-Za-z]*\d+[A-Za-z]*`，
+     同時用於 `citationLineheadPattern` 與 `fileWorkIdPattern`；
+  2. `goto.dart::normalizeCbetaGotoLinehead`：經號改 `[A-Za-z]*\d+[A-Za-z]?`，
+     **不再 `toUpperCase()`**（保留 `0128a` 的小寫尾字母），補零位數依
+     「字母在前 → 3 位、字母在後或無 → 4 位」決定，否則 `A001` 會被補成 `A0001`；
+  3. `lineheadWorkId`（`passage_resolver.dart`）、`_loadSectionTitle`
+     （`reader_citations.dart`）、`reader_page.dart` 兩處作品號反推，全部放寬到
+     `[A-Za-z]*\d+[A-Za-z]?`，否則這些書目的卷載入與品名會失敗。
+- ⚠️ 陷阱：`isCbetaGotoExpression` 的校驗正則也要同步放寬，否則
+  `CBETA 2026.R1, J01, no. A001, p. 1a1` 會被判成「不是行號」而不走 Goto。
+  另外 `workId` 反推必須用「藏別字母 + 完整經號」拼回（`J01`+`A001` = `JA001`），
+  不能直接把 linehead 前綴當作品編號。
+- 驗證：`dart run tool/check_linehead_prefixes.dart` →
+  「引文鏈路完整 5513 / Goto 往返失敗 0」；`dart analyze` 乾淨；
+  `flutter test test/widget_test.dart --name citation`（7 項）、
+  `test/catalog_cache_test.dart`、`test/sidx_test.dart`、
+  `test/scripture_render_test.dart` 全過。
+
 ---
 
 ## 3. 用這份文件批量測試

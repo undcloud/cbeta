@@ -267,7 +267,9 @@ void sortRefsByJuan(List<ScriptureVolumeRef> refs) {
 }
 
 String lineheadWorkId(String linehead) {
-  final match = RegExp(r'^([A-Z]+)\d+n(\d+[A-Z]?)_p').firstMatch(linehead);
+  final match = RegExp(
+    r'^([A-Z]+)\d+n([A-Za-z]*\d+[A-Za-z]?)_p',
+  ).firstMatch(linehead);
   return match == null ? '' : '${match.group(1)}${match.group(2)}';
 }
 

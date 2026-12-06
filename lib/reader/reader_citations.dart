@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../cbeta_api_headers.dart';
 import '../scripture/models.dart';
+import '../common/cbeta_linehead.dart';
 import '../common/text_patterns.dart';
 import 'reader_layout.dart';
 import '../widgets/display_text.dart';
@@ -108,12 +109,15 @@ Future<String?> _loadSectionTitle(
   ScripturePassage passage,
   String? selectedStartLinehead,
 ) async {
+  final normalizedStart = canonicalCbetaFilePrefix(selectedStartLinehead ?? '');
+  // 經號可能帶字母前後綴（`J01nA001`、`T02n0128a`、`ZW01na001`），與
+  // citationLineheadPattern 用同一個寬度，否則這些書目的品名會查不到。
   final work = RegExp(
-    r'^([A-Z]+)\d+n(\d+[A-Z]?)',
-  ).firstMatch(selectedStartLinehead ?? '');
-  if (work == null || selectedStartLinehead == null) return null;
+    r'^([A-Z]+)\d+n([A-Za-z]*\d+[A-Za-z]?)',
+  ).firstMatch(normalizedStart);
+  if (work == null || normalizedStart.isEmpty) return null;
   final workId = '${work.group(1)}${work.group(2)}';
-  final file = selectedStartLinehead.split('_p').first;
+  final file = normalizedStart.split('_p').first;
   final response = await http
       .get(
         Uri.https('cbdata.dila.edu.tw', '/stable/works/toc', {'work': workId}),
@@ -138,7 +142,7 @@ Future<String?> _loadSectionTitle(
   for (final node in result['mulu'] as List<dynamic>? ?? const []) {
     collect(node);
   }
-  final line = selectedStartLinehead.split('_p').last;
+  final line = normalizedStart.split('_p').last;
   final candidates = nodes.where((node) {
     return node['type'] == '品' &&
         node['file'] == file &&
@@ -189,7 +193,11 @@ String formatSelectedPassageForCopy(
 
 ({String volume, String number, String page, String column, String line})?
 _citationLocation(String? linehead) {
-  final match = citationLineheadPattern.firstMatch(linehead ?? '');
+  // 舊書籤／舊離線卷可能仍帶者 `YP20nP0026_p…` 這類重複藏別字元的行號，
+  // 解析前先正規化，引文才不會整段退回只有版本號。
+  final match = citationLineheadPattern.firstMatch(
+    canonicalCbetaFilePrefix(linehead ?? ''),
+  );
   if (match == null) return null;
   return (
     volume: match.group(1)!,

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
 import '../common/app_log.dart';
+import '../common/cbeta_linehead.dart';
 
 @immutable
 class CatalogNode {
@@ -285,7 +286,8 @@ _CatalogPayload _buildCatalogPayload(List<_CatalogSource> sources) {
   final workFiles = <String, String>{
     if (workFilesRaw.isNotEmpty)
       for (final entry in workFilesRaw.first.entries)
-        if (entry.value is String) entry.key: entry.value as String,
+        if (entry.value is String)
+          entry.key: canonicalCbetaFilePrefix(entry.value as String),
   };
 
   final metas = <String, _WorkMeta>{};

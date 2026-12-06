@@ -2,6 +2,7 @@ import 'package:html/dom.dart' as html_dom;
 import 'package:html/parser.dart' show parseFragment;
 
 import '../common/app_log.dart';
+import '../common/cbeta_linehead.dart';
 import 'models.dart';
 
 /// 逐行解析用到的正則只構造一次:離線搜尋會一次解析數萬行經文,
@@ -276,11 +277,18 @@ List<ScriptureLine> _parseScriptureHtmlImpl(String source) {
   void visit(html_dom.Node node) {
     if (node is html_dom.Element && node.classes.contains('lb')) {
       flushLine();
+      // 離線壓縮檔的錨點前綴來自經目 `work_files.json`，舊檔對多字母藏別會把
+      // 藏別末字重複貼到 `n` 之後（《成唯識論講記》YP0026 → `YP20nP0026`）。
+      // 這種形態下游一律解析不出卷號／頁碼（引文只剩 `(CBETA 2026.R1)`），
+      // 也和線上 API／Goto 拼出的 `YP20n0026` 對不上，所以在解析入口就正規化。
       final anchorId = node.attributes['id'];
-      linehead = anchorId?.replaceFirstMapped(
-        _joinedLineheadPattern,
-        (match) => '${match.group(1)}_p',
-      );
+      final normalized = anchorId == null
+          ? ''
+          : canonicalCbetaFilePrefix(anchorId).replaceFirstMapped(
+              _joinedLineheadPattern,
+              (match) => '${match.group(1)}_p',
+            );
+      linehead = normalized.isEmpty ? null : normalized;
       return;
     }
     if (node is html_dom.Element && node.localName == 'img') {

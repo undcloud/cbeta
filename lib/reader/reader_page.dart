@@ -1004,7 +1004,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }) {
     final linehead = passage.linehead;
     final workMatch = RegExp(
-      r'^([A-Z]+)\d+n(\d+[A-Z]?)_p',
+      r'^([A-Z]+)\d+n([A-Za-z]*\d+[A-Za-z]?)_p',
     ).firstMatch(linehead ?? '');
     final work =
         passage.work ??
@@ -1114,7 +1114,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   }) async {
     final linehead = passage.linehead;
     final workMatch = RegExp(
-      r'^([A-Z]+)\d+n(\d+[A-Z]?)_p',
+      r'^([A-Z]+)\d+n([A-Za-z]*\d+[A-Za-z]?)_p',
     ).firstMatch(linehead ?? '');
     final work =
         passage.work ??

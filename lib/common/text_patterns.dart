@@ -3,16 +3,30 @@
 final collapseWhitespacePattern = RegExp(r'\s+');
 final leadingParentheticalPattern = RegExp(r'^\s*（[^）]*）\s*');
 final workIdPattern = RegExp(r'^([A-Z]+\d+)');
-final fileWorkIdPattern = RegExp(r'^([A-Z]+)\d+n(\d+[A-Z]?)');
+
+/// 經號可能以字母開頭或結尾，比 `\d+[A-Z]?` 寬：
+/// - `J01nA001`（J 藏，經號 A001）
+/// - `T02n0128a`（別本，經號 0128a）
+/// - `ZW01na001`（小寫前綴 a001）
+/// 官方 CBReader2X `_parser_linehead` 用 `[AB]?\d{3,4}[a-z]?`，這裡放寬成
+/// 任意字母前後綴，兩者都能涵蓋。
+final _numberWithLetters = r'[A-Za-z]*\d+[A-Za-z]*';
+final fileWorkIdPattern = RegExp('^([A-Z]+)\\d+n($_numberWithLetters)');
 final citationBrPattern = RegExp(r'<br\s*/?>', caseSensitive: false);
 final htmlTagPattern = RegExp(r'<[^>]*>');
 
 /// 引文行號解析，形態靠齊 CBReader2X `cbreader.js` 的 `_parser_linehead`：
-/// 藏別前綴可多字母（GA040）、`_p` 的底線可省、頁碼可帶字母前綴
-/// （卍續／史部的 `ph017`）。這些任一項沒放寬，對應的書就會靜默退回
-/// 只有 `(CBETA ...)` 而沒有卷號頁碼的引文。
+/// `/([A-Z]+\d{2,3})n([AB]?\d{3,4}[a-z]?)_?p([a-z]?\d{3,4})([a-z])(\d\d)/gi`。
+///
+/// 該正則 `n` 之後允許 `[AB]?` 前綴與小寫尾綴，因此 `J01nA001`、
+/// `T02n0128a`、`ZW01na001` 在 CBReader2X 都能正常輸出卷號頁碼；本 App
+/// 早期把經號寫成 `\d+[A-Z]?`，上述書目會靜默退回只有 `(CBETA ...)`，
+/// 引文整段沒有卷號／經號／頁碼。這裡放寬成任意字母前後綴。
+///
+/// 頁碼可帶字母前綴（卍續／史部的 `ph017`）、`_p` 的底線可省
+/// （梵語千字文 `T54n2133Ap1190a13`），這兩項原本就已支援。
 final citationLineheadPattern = RegExp(
-  r'^([A-Z]+\d+)n(\d+[A-Z]?)_?p([a-z]?\d{3,4})([a-z])(\d+)$',
+  '^([A-Z]+\\d+)n($_numberWithLetters)_?p([a-z]?\\d{3,4})([a-z])(\\d+)\$',
 );
 
 /// 引文頁碼／行號的前導零（字母前綴之後）。
