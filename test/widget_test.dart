@@ -3179,18 +3179,30 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await scriptureDisplaySettings.load();
     var keywordRequests = 0;
-    var keywordRequestsAskedFacet = false;
+    // facet 的防回歸意圖：新搜尋的首頁請求要帶 facet=1（chips 的全域精確
+    // 計數來源），「載入更多」的分頁請求不該重複要（每頁多收 65～171KB）。
+    var firstPageAskedFacet = false;
+    var pagedRequestAskedFacet = false;
+    var pagedRequests = 0;
     final gate = Completer<void>();
     final client = MockClient((request) async {
       if (request.url.path == '/stable/search/all_in_one') {
-        keywordRequestsAskedFacet =
-            keywordRequestsAskedFacet ||
-            request.url.queryParameters.containsKey('facet');
+        final asksFacet = request.url.queryParameters.containsKey('facet');
+        final isPaged =
+            (int.tryParse(request.url.queryParameters['start'] ?? '0') ?? 0) >
+            0;
+        if (isPaged) {
+          pagedRequests++;
+          pagedRequestAskedFacet = pagedRequestAskedFacet || asksFacet;
+        } else {
+          firstPageAskedFacet = firstPageAskedFacet || asksFacet;
+        }
         keywordRequests++;
         if (keywordRequests == 2) await gate.future;
         return http.Response(
           jsonEncode({
-            'num_found': 1,
+            // 比回傳筆數多，`hasMore` 才會成立、才發得出分頁請求。
+            'num_found': 2,
             'total_term_hits': 1,
             'results': [
               {
@@ -3256,7 +3268,24 @@ void main() {
       gate.complete();
       await tester.pumpAndSettle();
       expect(find.textContaining('長阿含經'), findsWidgets);
-      expect(keywordRequestsAskedFacet, isFalse);
+      // 新搜尋的首頁請求帶 facet=1。
+      expect(firstPageAskedFacet, isTrue);
+
+      // num_found=2 > 已載入 1 筆 → 還有下一頁。直接呼叫 loadMore 而不是
+      // 捲動／點按鈕：捲動會走 extentAfter 的自動載入判斷，把上面的
+      // `keywordRequests` 計數一起攪動。
+      final pageState = tester.state<ScriptureSearchPageState>(
+        find.byType(ScriptureSearchPage),
+      );
+      expect(pageState.hasMore, isTrue);
+      pageState.loadMore();
+      for (var attempt = 0; attempt < 60 && pagedRequests < 1; attempt++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await tester.pumpAndSettle();
+      expect(pagedRequests, greaterThanOrEqualTo(1));
+      // 分頁請求不重複要 facet。
+      expect(pagedRequestAskedFacet, isFalse);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();

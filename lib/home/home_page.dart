@@ -19,6 +19,7 @@ import '../search/passage_resolver.dart';
 import '../common/app_lifecycle.dart';
 import '../common/app_log.dart';
 import '../common/cbeta_http_client.dart';
+import '../common/perf_diagnostics.dart';
 import '../common/perf_log.dart';
 import '../download/catalog_cache.dart';
 import '../settings/display_settings.dart';
@@ -27,8 +28,10 @@ import '../app_update/app_update.dart';
 import '../dictionary/dictionary_sticky_headers.dart';
 import '../reader/reader_page.dart';
 import '../reader/reader_store.dart';
+import '../search/facet_panel.dart';
 import '../search/full_text_search_page.dart';
 import '../search/search_api.dart';
+import '../search/search_facets.dart';
 import '../settings/display_settings_ui.dart';
 import '../widgets/display_text.dart';
 import '../widgets/result_widgets.dart';
@@ -81,11 +84,361 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     if (kDebugMode) debugPrint('SEARCH_DIAG $message');
   }
 
+  /// build 路上同步重活的計時門檻：低於一幀預算（16.6ms）的數字沒有調查
+  /// 價值，寫了反而把 perf.log 的 2MB 額度淹掉。
+  static const int _slowBuildMs = 16;
+
+  /// 超過門檻才寫一列 `phase`。`PerfDiagnostics.enabled` 是編譯期常數，
+  /// 正式包（未帶旗標）整段連同 label 字串一起被 tree-shaking 移除。
+  void _logSlow(String label, int elapsedMs, String detail) {
+    if (!PerfDiagnostics.enabled || elapsedMs < _slowBuildMs) return;
+    PerfLog.mark(label, detail: '$detail took=${elapsedMs}ms');
+  }
+
   /// 分組結果的快取。分組本身是 O(命中數) 的列表重建,不該在每次
   /// 全頁重建時重跑;列表被換掉時再看簽名，避免每次重建都掃全部結果。
   List<ScriptureSearchResult>? _groupedResultsCache;
   List<ScriptureSearchResult> _groupedResultsSource = const [];
   String? _groupedResultsSignature;
+
+  /// 結果篩選（facets）狀態。預設收起，收起時面板只畫一列標題、chips 樹不進
+  /// build；統計與過濾都只在「面板展開」且「分組結果或選取變動」時才算，
+  /// 用下面幾個欄位快取，避免掃描每 500ms 發布時反覆掃全表。
+  bool _facetsExpanded = false;
+  FacetSelection _facetSelection = FacetSelection.empty;
+  final Map<FacetGroup, int> _facetGroupShownCounts = {};
+  FacetData _facetData = FacetData.empty;
+  List<ScriptureSearchResult> _facetDataSource = const [];
+
+  /// 離線聯動剪枝的倒排索引與上下文快取：索引按 results 身分建一次
+  /// （掃描發布換列表才重建），候選/計數按 `結果數|選取簽名` 快取，
+  /// 點選只重算一次 posting 交集（亞毫秒）。
+  FacetIndex? _facetIndex;
+  List<ScriptureSearchResult>? _facetIndexSource;
+  String? _facetContextKey;
+
+  /// 聯網 chips 的顯示來源＝伺服端 `facet` 區塊解出的**全域精確**計數
+  /// （CBETA 網頁端同一來源）。新搜尋與套用篩選的首頁請求都帶 `facet=1`，
+  /// 「載入更多」不帶；命中快取時從快照頂回。
+  ///
+  /// 為 null 時（facet 還沒回來、請求失敗、或離線）面板退回
+  /// `_facetData` 的本地統計近似值。
+  FacetData? _serverFacet;
+
+  /// 套用篩選後的「分組結果」視圖，與 `_groupedResultsCache` 同樣按來源快取。
+  List<ScriptureSearchResult>? _filteredResultsCache;
+  List<ScriptureSearchResult> _filteredResultsSource = const [];
+  FacetSelection _filteredResultsSelection = FacetSelection.empty;
+
+  /// 在線篩選＝服務端全域過濾（實測 `all_in_one` 的直接欄位參數生效，
+  /// 組內逗號 OR、組間 AND）：點選會重發請求，`_appliedFacetSelection` 記
+  /// 目前 `results`/分頁游標實際對應的選取。
+  FacetSelection _appliedFacetSelection = FacetSelection.empty;
+
+  /// 套用篩選的獨立 token：不借用 `requestToken`（那會連帶作廢經目／字典的
+  /// pending），但每次新搜尋/換模式都會 `_resetFacetState` 讓舊套用失效。
+  int _facetToken = 0;
+
+  /// 有帶篩選的請求在飛。聯網改成「暫存＋套用篩選按鈕」後，`_facetSelection`
+  /// 與 `_appliedFacetSelection` 不同**不再等價於「請求在飛」**（使用者可能
+  /// 只是又點了一個 chip 還沒套用），所以改用顯式旗標。
+  bool _facetApplying = false;
+
+  /// 目前 results 對應的線上快取鍵＝已套用選取的簽名（恆等式，不另存欄位）。
+  String get _resultsFilterKey => _appliedFacetSelection.signature;
+
+  FacetServerFilters get _appliedServerFilters =>
+      _appliedFacetSelection.serverFilters(_creatorIdRegistry);
+
+  /// 作譯者名 → A 編號集合的累積表。
+  ///
+  /// `serverFilters` 需要把選中的人名換成編號。編號主要來自伺服端 facet
+  /// 區塊（一名可對應多編號，同名不同人），結果行的 `creators_with_id` 是
+  /// 補充來源。篩選後新一輪 facet 可能不再包含某個已選作者，若只用本輪映射
+  /// 那個維度就會靜默失效——所以發現過就合併記住，一次搜尋的生命週期內累積
+  /// （`_resetFacetState` 清空）。
+  final Map<String, Set<String>> _creatorIdRegistry = {};
+
+  void _registerCreatorIds(FacetData data) {
+    if (data.creatorIdsByName.isEmpty) return;
+    data.creatorIdsByName.forEach(
+      (name, ids) =>
+          _creatorIdRegistry.putIfAbsent(name, () => <String>{}).addAll(ids),
+    );
+  }
+
+  /// 面板主體（統計列後與「篩成 0 筆」兩個位置共用）。
+  ///
+  /// `groupedShown`＝目前實際要渲染的分組清單（離線＝本地過濾後、聯網＝
+  /// results 本身），用在「符合 N 部」與範圍說明。
+  ///
+  /// 聯網走 CBETA 網頁的兩層流程：chips 只**暫存**選取，按「套用篩選」才
+  /// 發帶參數請求（多個條件逐個點就會各打一次全域查詢，單字一次要幾秒）；
+  /// 離線是本地過濾、即點即生效，不顯示套用按鈕。
+  Widget _buildFacetPanel(List<ScriptureSearchResult> groupedShown) {
+    final offline = offlineSearchActive;
+    // 「符合 N 部」：離線＝本地過濾後的組數；聯網已套用篩選時 results 就是
+    // 服務端全域過濾的結果，但只載入了幾頁，用伺服端回的 totalFound 才是
+    // 全局數（未套用時不顯示這個數字）。
+    final onlineApplied = !offline && _appliedFacetSelection.isNotEmpty;
+    final matched = onlineApplied ? totalFound : groupedShown.length;
+    return SearchFacetPanel(
+      expanded: _facetsExpanded,
+      data: _facetData,
+      selection: _facetSelection,
+      groupShownCounts: _facetGroupShownCounts,
+      matchedCount: matched,
+      scopeLabel: _facetScopeLabel(groupedShown.length),
+      busy: _facetApplying,
+      deferApply: !offline,
+      appliedCount: offline
+          ? _facetSelection.length
+          : _appliedFacetSelection.length,
+      canApply:
+          !offline &&
+          _facetSelection.signature != _appliedFacetSelection.signature,
+      canClear: offline
+          ? _facetSelection.isNotEmpty
+          : _facetSelection.isNotEmpty || _appliedFacetSelection.isNotEmpty,
+      onToggleExpanded: () {
+        AppLog.op(
+          _facetsExpanded ? 'facet.close' : 'facet.open',
+          note: 'q=$submittedQuery',
+        );
+        setState(() {
+          _facetsExpanded = !_facetsExpanded;
+        });
+      },
+      onToggleValue: _onFacetValueToggled,
+      onApply: _onFacetApplyPressed,
+      onExpandGroup: (group) => setState(() {
+        final current =
+            _facetGroupShownCounts[group] ?? SearchFacetPanel.groupPreviewCount;
+        _facetGroupShownCounts[group] =
+            current + SearchFacetPanel.groupExpandStep;
+      }),
+      onCollapseGroup: (group) => setState(() {
+        _facetGroupShownCounts.remove(group);
+      }),
+      onClear: () {
+        if (offline) {
+          setState(() {
+            _facetSelection = FacetSelection.empty;
+            _facetGroupShownCounts.clear();
+            _filteredResultsCache = null;
+          });
+          return;
+        }
+        if (_facetSelection.isEmpty && _appliedFacetSelection.isEmpty) return;
+        AppLog.op('facet.clear');
+        setState(() {
+          _facetSelection = FacetSelection.empty;
+          _facetGroupShownCounts.clear();
+          _facetApplying = true;
+        });
+        unawaited(_applyFacetSelection(FacetSelection.empty));
+      },
+    );
+  }
+
+  /// 面板底部的範圍說明。聯網 chips 的計數來自首搜／套用時同響應回傳的
+  /// `facet` 區塊（伺服器全域精確，CBETA 網頁同模型）；facet 尚未回來或
+  /// 失敗時退回「已載入頁近似」，文案要老實講。
+  String _facetScopeLabel(int loadedCount) {
+    if (offlineSearchActive) {
+      return '篩選範圍為已找到的 $loadedCount 部；點選後各組聯動剪枝';
+    }
+    final server = _serverFacet;
+    if (server != null && !server.isEmpty) {
+      if (_appliedFacetSelection.isEmpty) {
+        return '括號計數為伺服器全域命中數';
+      }
+      return '已由伺服器全域篩選：共 $totalFound 部，已載入 $loadedCount 部';
+    }
+    return '括號計數來自已載入的 $loadedCount 部；全域計數更新中…';
+  }
+
+  /// 點選篩選值。
+  ///
+  /// - **離線**：本地過濾即點即生效（速度很快，不需要確認按鈕）。
+  /// - **聯網**：只**暫存**選取（`_facetSelection`），不動 `results`、不發請求；
+  ///   要按「套用篩選」（`_onFacetApplyPressed`）才重發帶參數請求做全域過濾。
+  ///   多個條件逐個點就會各打一次幾秒的全域查詢，所以改成一次套用。
+  void _onFacetValueToggled(FacetGroup group, String value) {
+    // note 帶 (+/-) 標記本次是選中還是取消（真機日誌裡每個值常成對出現，
+    // 沒有方向就分不清是反覆切換還是重複點），並帶上實際會送出的 A 編號
+    //（作者維度一名可對應多編號），日誌才能對上「點的到底是誰、伺服器收到什麼」。
+    final adding = !_facetSelection.valuesOf(group).contains(value);
+    final ids = group == FacetGroup.creator ? _creatorIdRegistry[value] : null;
+    final suffix = ids != null && ids.isNotEmpty ? '(${ids.join("|")})' : '';
+    AppLog.op(
+      'facet.pick',
+      note: '${group.name}=$value${adding ? "+" : "-"}$suffix',
+    );
+    final next = _facetSelection.toggled(group, value);
+    if (offlineSearchActive) {
+      setState(() {
+        _facetSelection = next;
+        _filteredResultsCache = null;
+      });
+      return;
+    }
+    setState(() {
+      _facetSelection = next;
+    });
+  }
+
+  /// 「套用篩選」按鈕：把暫存的 `_facetSelection` 送去做服務端全域過濾。
+  /// 選取與已套用相同時不重發（按鈕此時是 disabled，這裡再擋一次）。
+  void _onFacetApplyPressed() {
+    if (_facetApplying) return;
+    if (_facetSelection.signature == _appliedFacetSelection.signature) return;
+    AppLog.op('facet.apply', note: 'n=${_facetSelection.length}');
+    setState(() {
+      _facetApplying = true;
+      keywordSearchError = null;
+    });
+    unawaited(_applyFacetSelection(_facetSelection));
+  }
+
+  Future<void> _applyFacetSelection(FacetSelection selection) async {
+    final token = ++_facetToken;
+    final query = submittedQuery;
+    if (query.isEmpty) return;
+    final filters = selection.serverFilters(_creatorIdRegistry);
+    _searchLog(
+      'facet apply q="$query" sel=${selection.signature} '
+      'params=${filters.toQueryParameters()}',
+    );
+    PerfLog.mark(
+      'search.facetApply',
+      detail: 'q=$query sel=${selection.length}',
+    );
+    // 有快取就先頂住畫面（同字同篩選以前查過），沒有就保留舊結果轉圈。
+    final cached = FullTextSearchCache.get(
+      query,
+      offline: false,
+      filterKey: selection.signature,
+    );
+    if (cached != null && mounted && token == _facetToken) {
+      setState(() {
+        results = cached.results;
+        nextStart = cached.nextStart;
+        totalFound = cached.totalFound;
+        totalTermHits = cached.totalTermHits;
+        hasMore = cached.hasMore;
+        _appliedFacetSelection = selection;
+        _facetApplying = false;
+        if (cached.facet != null) {
+          _serverFacet = cached.facet;
+          _registerCreatorIds(cached.facet!);
+        }
+        _filteredResultsCache = null;
+        _groupedResultsCache = null;
+        _groupedResultsSource = const [];
+        _groupedResultsSignature = null;
+        _facetDataSource = const [];
+        _expandedWorkKey = null;
+        _expandedJuanKey = null;
+        keywordVisibleGroups = initialKeywordVisibleGroups;
+        _keywordTotalGroups = 0;
+        _keywordBuiltGroups = 0;
+      });
+      if (resultsScrollController.hasClients) {
+        resultsScrollController.jumpTo(0);
+      }
+      return;
+    }
+    try {
+      // 套用篩選的請求也帶 facet=1（CBETA 網頁 doFilteredSearch 同行為）：
+      // 計數跟著篩選上下文更新，且候選集不會塌縮成只剩被選值。
+      final batch = await _searchAllInOne(
+        query,
+        start: 0,
+        filters: filters,
+        withFacet: true,
+      );
+      if (!mounted || token != _facetToken) return;
+      final serverFacet = buildFacetDataFromServer(batch.facetRaw);
+      setState(() {
+        results = batch.results;
+        nextStart = batch.nextStart;
+        totalFound = batch.totalFound;
+        totalTermHits = batch.totalTermHits;
+        hasMore = batch.hasMore;
+        // 套用完成：applied＝這次送的選取（暫存可能已被使用者又改過，
+        // 兩者不同是正常狀態——按鈕會重新可點，badge 只記 applied）。
+        _appliedFacetSelection = selection;
+        _facetApplying = false;
+        // 與 CBETA 網頁同：套用後自動收合面板，直接看過濾後的結果。
+        _facetsExpanded = false;
+        keywordSearchError = null;
+        if (serverFacet != null) {
+          _serverFacet = serverFacet;
+          _registerCreatorIds(serverFacet);
+        }
+        // 換了一批結果：分組／統計／過濾快取全部作廢，卡片按 workKey 復用。
+        _filteredResultsCache = null;
+        _groupedResultsCache = null;
+        _groupedResultsSource = const [];
+        _groupedResultsSignature = null;
+        _facetDataSource = const [];
+        _expandedWorkKey = null;
+        _expandedJuanKey = null;
+        keywordVisibleGroups = initialKeywordVisibleGroups;
+        _keywordTotalGroups = 0;
+        _keywordBuiltGroups = 0;
+        FullTextSearchCache.remember(
+          query,
+          offline: false,
+          results: results,
+          nextStart: nextStart,
+          totalFound: totalFound,
+          totalTermHits: totalTermHits,
+          hasMore: hasMore,
+          filterKey: selection.signature,
+          facet: _serverFacet,
+        );
+      });
+      if (resultsScrollController.hasClients) {
+        resultsScrollController.jumpTo(0);
+      }
+      PerfLog.mark(
+        'search.facetApplied',
+        detail: 'results=${results.length} total=$totalFound',
+      );
+    } catch (error) {
+      _searchLog('facet apply failed: $error');
+      if (!mounted || token != _facetToken) return;
+      // 失敗：保留使用者的暫存選取（不抹掉），只清掉「套用中」，讓「套用篩選」
+      // 按鈕重新可點、可以直接重試。已套用的舊結果與舊選取（applied）不動。
+      setState(() {
+        _facetApplying = false;
+        keywordSearchError = isRequestTimeout(error)
+            ? '篩選查詢逾時（等待超過 ${keywordSearchTimeout.inSeconds} 秒），請再按一次套用。'
+            : '篩選查詢失敗：$error';
+      });
+    }
+  }
+
+  void _resetFacetState() {
+    _facetsExpanded = false;
+    _facetSelection = FacetSelection.empty;
+    _facetGroupShownCounts.clear();
+    _facetData = FacetData.empty;
+    _facetDataSource = const [];
+    _facetIndex = null;
+    _facetIndexSource = null;
+    _facetContextKey = null;
+    _serverFacet = null;
+    _creatorIdRegistry.clear();
+    _filteredResultsCache = null;
+    _filteredResultsSource = const [];
+    _filteredResultsSelection = FacetSelection.empty;
+    _appliedFacetSelection = FacetSelection.empty;
+    _facetApplying = false;
+    _facetToken++;
+  }
 
   /// 正文分組卡片的 widget 快取：掃描 publish 只重建「結果物件變了」的組，
   /// 其餘復用同一 widget 實例（`updateChild` 對相同實例短路，state.build
@@ -357,6 +710,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _stopOfflineScan();
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
+    // 連網／離線的 metadata 來源不同（線上自帶、離線查經目），舊選取可能
+    // 一筆都對不上，換模式時一併清掉。
+    _resetFacetState();
     setState(() {
       results = const [];
       keywordSearchError = null;
@@ -1099,6 +1455,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     if (!reuseOfflineScan) _stopOfflineScan();
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
+    _resetFacetState();
     setState(() {
       submittedQuery = query;
       results = const [];
@@ -1248,7 +1605,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         return;
       }
 
-      final cached = FullTextSearchCache.get(query, offline: false);
+      final cached = FullTextSearchCache.get(
+        query,
+        offline: false,
+        filterKey: _resultsFilterKey,
+      );
       _searchLog('online cache=${cached == null ? 0 : cached.results.length}');
       if (cached != null && mounted && token == requestToken) {
         // 同一個字再查一次時先用上次的線上結果頂住畫面,回覆後再整批取代;
@@ -1264,14 +1625,24 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
           totalFound = cached.totalFound;
           totalTermHits = cached.totalTermHits;
           hasMore = cached.hasMore;
+          // 快取快照帶著上次的伺服端精確計數，面板直接頂回，不必等 API。
+          if (cached.facet != null) {
+            _serverFacet = cached.facet;
+            _registerCreatorIds(cached.facet!);
+          }
         });
       }
       _scheduleServerSlowHint(token);
-      final batch = await _searchAllInOne(query, start: 0);
+      final batch = await _searchAllInOne(
+        query,
+        start: 0,
+        filters: _appliedServerFilters,
+        withFacet: true,
+      );
       _searchLog(
         'online response results=${batch.results.length} '
         'totalFound=${batch.totalFound} termHits=${batch.totalTermHits} '
-        'hasMore=${batch.hasMore}',
+        'hasMore=${batch.hasMore} facet=${batch.facetRaw != null}',
       );
       _serverSlowTimer?.cancel();
       _serverSlowTimer = null;
@@ -1290,6 +1661,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         hasMore = batch.hasMore;
         offlineScannedVolumes = 0;
         offlineTotalVolumes = 0;
+        // 伺服端的全域精確計數（首搜帶 facet=1 才會回）。拿不到時保留舊值，
+        // 讓面板退回本地統計而不是清空。
+        final serverFacet = buildFacetDataFromServer(batch.facetRaw);
+        if (serverFacet != null) {
+          _serverFacet = serverFacet;
+          _registerCreatorIds(serverFacet);
+        }
+        _facetDataSource = const [];
         FullTextSearchCache.remember(
           query,
           offline: false,
@@ -1298,6 +1677,8 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
           totalFound: totalFound,
           totalTermHits: totalTermHits,
           hasMore: hasMore,
+          filterKey: _resultsFilterKey,
+          facet: _serverFacet,
         );
       });
       PerfLog.mark(
@@ -1887,6 +2268,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     if (fromScroll && _scrollLoadMoreHalted) return;
     // 離線掃描自己會一塊一塊推進,不需要捲動或按鈕再觸發。
     if (offlineSearchActive) return;
+    // 套用篩選的請求在飛時先不要續頁：結果整批即將被替換，現在追加會把
+    // 兩批不同條件的結果混在同一個 list 裡。
+    if (_facetApplying) return;
     // 手動按下「載入更多」永遠保留重試能力。
     if (!fromScroll) _scrollLoadMoreHalted = false;
     final token = requestToken;
@@ -1895,7 +2279,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       loadMoreError = null;
     });
     try {
-      final batch = await _searchAllInOne(submittedQuery, start: nextStart);
+      final batch = await _searchAllInOne(
+        submittedQuery,
+        start: nextStart,
+        filters: _appliedServerFilters,
+      );
       if (!mounted || token != requestToken) return;
       _scrollLoadMoreHalted = fromScroll && batch.results.isEmpty;
       setState(() {
@@ -1913,6 +2301,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
           totalFound: totalFound,
           totalTermHits: totalTermHits,
           hasMore: hasMore,
+          filterKey: _resultsFilterKey,
+          // 分頁請求不帶 facet，但快照要留住既有計數，否則同字重查時
+          // 面板會平白退回本地近似值。
+          facet: _serverFacet,
         );
       });
     } catch (error) {
@@ -1953,6 +2345,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
     _modeChangePending = false;
+    _resetFacetState();
     // 清空結果不拆池：實測殺掉四個 worker 不會把 anon 還回去，下一輪重生與
     // 重讀索引反而讓收尾水位一輪輪墊高；池留給下一次搜尋，離開頁面或被
     // 閱讀器完全蓋住時才在 `dispose()`／轉場回呼裡釋放。
@@ -2002,8 +2395,17 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     });
   }
 
-  Future<SearchBatch> _searchAllInOne(String query, {required int start}) =>
-      fetchSearchBatch(query, start: start);
+  Future<SearchBatch> _searchAllInOne(
+    String query, {
+    required int start,
+    FacetServerFilters filters = FacetServerFilters.empty,
+    bool withFacet = false,
+  }) => fetchSearchBatch(
+    query,
+    start: start,
+    filters: filters,
+    withFacet: withFacet,
+  );
 
   @override
   void dispose() {
@@ -2013,6 +2415,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _indexUpdate.removeListener(_onIndexUpdateChanged);
     _serverSlowTimer?.cancel();
     _settingsHeapProbeTimer?.cancel();
+    _facetToken++;
     _ownRoute?.secondaryAnimation?.removeListener(_onRouteTransitionChanged);
     _stopOfflineScan();
     _releaseOfflineScanPool();
@@ -2867,6 +3270,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _groupedResultsSignature = null;
       return results;
     }
+    final groupWatch = Stopwatch()..start();
     final signature = StringBuffer();
     for (final result in results) {
       signature
@@ -2885,10 +3289,97 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       return cached;
     }
     final grouped = groupResultsByWork(results);
+    _logSlow(
+      'search.group',
+      groupWatch.elapsedMilliseconds,
+      'n=${results.length} q=$submittedQuery',
+    );
     _groupedResultsCache = grouped;
     _groupedResultsSource = results;
     _groupedResultsSignature = text;
     return grouped;
+  }
+
+  /// 面板顯示用的分組結果 + 目前篩選 = 實際要渲染的清單。
+  ///
+  /// 篩選是純視圖層：不重發請求、不改 `results`，只在分組結果之上做一次
+  /// `where`。快取條件與 `_groupedResultsCache` 同款（來源身分 + 選取身分），
+  /// 掃描每 500ms 發布時只有「結果列表真的換了」才重算。
+  List<ScriptureSearchResult> _filteredSearchResults(
+    List<ScriptureSearchResult> grouped,
+  ) {
+    if (_facetSelection.isEmpty) return grouped;
+    final cached = _filteredResultsCache;
+    if (cached != null &&
+        identical(grouped, _filteredResultsSource) &&
+        identical(_facetSelection, _filteredResultsSelection)) {
+      return cached;
+    }
+    final watch = Stopwatch()..start();
+    final filtered = applyFacetSelection(grouped, _facetSelection);
+    _logSlow(
+      'search.facetFilter',
+      watch.elapsedMilliseconds,
+      'n=${grouped.length} sel=${_facetSelection.length} '
+          'kept=${filtered.length}',
+    );
+    _filteredResultsCache = filtered;
+    _filteredResultsSource = grouped;
+    _filteredResultsSelection = _facetSelection;
+    return filtered;
+  }
+
+  /// 面板 chips 的資料來源。
+  ///
+  /// - **聯網**：一律偏好 `_serverFacet`（首搜／套用篩選的 `facet=1` 回傳，
+  ///   全域精確，且篩選後候選集仍完整——CBETA 網頁同模型）。只有 facet 還沒
+  ///   回來或請求失敗時，才退回本地統計（已載入頁的近似值）。
+  /// - **離線**：走**聯動剪枝**——`_facetIndex`（倒排索引，按 results 身分
+  ///   快取一次）＋ `computeFacetDataContext`（自排除式上下文計數，走 posting
+  ///   清單、亞毫秒）。點選一個條件後，其他組立刻只剩仍有命中的值、括號
+  ///   計數跟著上下文走；本組保留全部已選與可加選的值。只在面板展開時算，
+  ///   收起時完全不碰結果列表（零成本）。
+  FacetData _facetDataFor(List<ScriptureSearchResult> grouped) {
+    if (!offlineSearchActive && _serverFacet != null) {
+      final server = _serverFacet!;
+      if (!identical(server, _facetData)) {
+        _facetData = server;
+        _facetDataSource = grouped;
+      }
+      return server;
+    }
+    if (!_facetsExpanded) return _facetData;
+    if (offlineSearchActive) {
+      if (!identical(grouped, _facetIndexSource)) {
+        _facetIndex = buildFacetIndex(grouped);
+        _facetIndexSource = grouped;
+        // 索引換了，上下文結果一併作廢（哪怕選取簽名沒變）。
+        _facetContextKey = null;
+      }
+      final contextKey = '${grouped.length}|${_facetSelection.signature}';
+      if (_facetContextKey != contextKey) {
+        _facetData = computeFacetDataContext(
+          _facetIndex!,
+          _facetSelection,
+        ).data;
+        _facetContextKey = contextKey;
+      }
+      _facetDataSource = grouped;
+      return _facetData;
+    }
+    if (identical(grouped, _facetDataSource) && !_facetData.fromServer) {
+      return _facetData;
+    }
+    final watch = Stopwatch()..start();
+    _facetData = buildFacetData(grouped);
+    _registerCreatorIds(_facetData);
+    _logSlow(
+      'search.facets',
+      watch.elapsedMilliseconds,
+      'n=${grouped.length} q=$submittedQuery',
+    );
+    _facetDataSource = grouped;
+    return _facetData;
   }
 
   List<Widget> _buildKeywordSectionSlivers(BuildContext context) {
@@ -2999,6 +3490,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
 
     if (results.isEmpty) {
+      // 「篩成 0 筆」時仍要顯示面板（有清除／重新套用的入口）。联网看的是
+      // **已套用**的選取（是它讓結果變空），離線看暫存＝生效的本地選取。
+      final filterActive = offlineSearchActive
+          ? _facetSelection.isNotEmpty
+          : _appliedFacetSelection.isNotEmpty;
       if (!offlineVolumesMissing &&
           !connectionFailurePrompt &&
           keywordSearchError == null &&
@@ -3014,6 +3510,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                   child: Text(
                     offlineSearchActive
                         ? '離線模式下，本地已儲存的經目與經文中找不到「$submittedQuery」'
+                        : filterActive
+                        ? '在此篩選條件下找不到「$submittedQuery」相關經文，'
+                              '請調整或清除篩選。'
                         : '找不到「$submittedQuery」相關經文',
                     style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                       color: const Color(0xFF687671),
@@ -3021,6 +3520,17 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                   ),
                 ),
               ),
+            ),
+          ),
+        );
+      }
+      // 篩選成 0 筆時面板仍要出現，否則沒有「清除篩選」的入口。
+      if (filterActive) {
+        slivers.add(
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+              child: _buildFacetPanel(const []),
             ),
           ),
         );
@@ -3058,7 +3568,43 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     );
 
     // Work 列表，每个 work 使用 sticky header
-    final groupedResults = _groupedSearchResults();
+    // 篩選面板放在統計列之後、清單之前。面板預設收起，收起時只畫一列標題
+    // （`_facetDataFor` 直接回舊值、不掃表）；只有展開後才做一次 O(n) 統計。
+    //
+    // 出現條件：已分組**至少兩部**作品，或已有套用的篩選（後者是為了讓
+    // 「篩出 0～1 部」時仍有「清除篩選」的入口，不然使用者會被鎖死在空結果）。
+    // 只有一部時篩選沒有意義，而多這一列標題會把唯一一張卡片推出捲動快取區
+    // （測試 600px 畫面實測），得不償失。
+    //
+    // 聯網點選＝暫存選取，按「套用篩選」才重發帶欄位參數的請求做**全域**
+    // 服務端過濾（見 _onFacetApplyPressed/_applyFacetSelection）；
+    // 離線點選＝本地過濾（結果列表不變，只換渲染用的視圖）。
+    final groupedAll = _groupedSearchResults();
+    // 已套用（聯網）／已生效（離線）的篩選可能把結果壓到 0～1 部，這時仍要
+    // 顯示面板，才有「清除／重新套用」的入口。
+    final hasAppliedFilter = offlineSearchActive
+        ? _facetSelection.isNotEmpty
+        : _appliedFacetSelection.isNotEmpty;
+    final showFacetPanel = groupedAll.length > 1 || hasAppliedFilter;
+    // 這個呼叫有副作用：展開時重算並快取 `_facetData`（收起時直接回舊值）。
+    _facetDataFor(groupedAll);
+    if (showFacetPanel) {
+      final groupedShown = offlineSearchActive
+          ? _filteredSearchResults(groupedAll)
+          : groupedAll;
+      slivers.add(
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+            child: _buildFacetPanel(groupedShown),
+          ),
+        ),
+      );
+    }
+
+    final groupedResults = offlineSearchActive
+        ? _filteredSearchResults(groupedAll)
+        : groupedAll;
     _keywordTotalGroups = groupedResults.length;
     // 分帧泵：目标组数（keywordVisibleGroups）与实际渲染组数
     // （_keywordBuiltGroups）分离。一次建 10–20 张新卡在低端机单帧就要

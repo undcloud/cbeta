@@ -15,6 +15,8 @@
 - `lib/home/home_page.dart`：首页搜索、Goto、经目/作译者查询与词典查询的调用点；
 - `lib/reader/`：卷内搜索与阅读器高亮的调用点；
 - `lib/search/search_api.dart`：线上分页搜索请求（`SearchBatch`、`fetchSearchBatch`、`parseSearchResult`）；
+- `lib/search/search_facets.dart`：结果筛选（facets）的本地统计与过滤纯函数（`buildFacetData`、`applyFacetSelection`、`facetMetaOf`）；
+- `lib/search/facet_panel.dart`：结果筛选面板 UI（默认折叠、折叠时不 build chips 树）；
 - `lib/search/passage_resolver.dart`：Goto/行号 → `ScripturePassage` 的本地与线上解析；
 - `lib/search/full_text_search_page.dart`：旧全文搜索页（未被引用，见下）；
 - `lib/dictionary/fodict_service.dart`：词典读取、按 key 匹配与 key 命中统计；
@@ -913,7 +915,7 @@ return scriptureDisplaySettings.showSimplifiedText
 
 ### 11.5 在线全文延迟
 
-- `_fetchSearchBatch` 只发 `q`、`start`、`rows`、`around`，**不再请求 `facet`**：实测 `facet=1` 会让服务器多做一轮汇总，同一查询慢 2～6 倍（单字如「来」可差十几秒），而回传的分面栏位在本 App 没有任何使用者；
+- `_fetchSearchBatch` 發 `q`、`start`、`rows`、`around`（`withFacet: true` 時再加 `facet=1`，見 11.7）。**2026-12-05 複核修正**：舊記錄「facet=1 讓同一查詢慢 2～6 倍」是**傳輸假象**——回應自帶的 `time` 欄位（伺服端碼錶）顯示帶不帶 facet 都只有 10～300ms，facet 彙總本身近乎免費；多出來的是 180～520KB 的回應體（gzip 後 65～171KB），開發容器到 cbdata 的鏈路實測僅 ~9KB/s，才把牆鐘拉到 20～60 秒。真機網路下這筆成本主要是流量，不是等待；因此現在首搜／套用篩選的請求都帶 facet，分頁不帶。
 - 单字查询仍有服务端下限（约 3.5～4 秒），这是移除 `facet` 后剩下的时间，客户端无法再压缩；
 - 因此 `_loadKeywordResults` 采用 stale-while-revalidate：先发 `_searchAllInOne`，但只要 `FullTextSearchCache.get(query, offline: false)` 有上次的線上快照就立刻用它的 `results` / `nextStart` / `totalFound` / `totalTermHits` / `hasMore` 顶住画面（并把 `isLoading` 关掉），API 回来后整批取代并重新 `remember`；同一个字再查第二次时不再面对空白转圈；
 - `FullTextSearchCache` 最多保留 **3 份快照**（LRU，`get` 也算一次使用）：离线发布虽每 500ms 一次，但快照只在扫完或距上次 ≥2 秒才写入。超出上限淘汰最旧查询——十连搜时十份 4000+ 结果与待展开命中不能全部钉在内存里，代价是再查更早的词要重扫；
@@ -941,7 +943,23 @@ return scriptureDisplaySettings.showSimplifiedText
 - **本地查完也必须走完 `finally`**：整段包在外层 `try/finally` 里清 `isCatalogSearchPending`，因为 `_updateCombinedSearchError()` 与 `isLoading` 要等两个 pending 都结束才更新，卡在 `true` 会让全文逾时的提示信息完全不被显示（这是先前本地经目抢答后错误信息消失的原因）；
 - `/stable/search/toc` 只剩「選擇佛經 → 經目查詢」分页的 `_runTocSearch` 还在用：它先本地 `searchWorks` 铺满，再合并远端 `type == 'work'` 的行（远端优先、按 work 去重），请求失败时保留本地结果。要按人名／朝代查，用侧栏的「作譯者」「年代」分页，而不是首页搜索框。
 
-实测数据（供后续调整参考）：`facet=1` 让同一查询慢 2～6 倍；移除后单字仍有 3.5～4 秒下限；「來」`all_in_one` 26.3 秒；「法」`toc` 56～79 秒／1177 笔；三个搜索请求并行约 2 秒、串行约 5.5 秒。
+实测数据（供后续调整参考）：单字查询的服务端下限约 2.4～9 秒（`time` 码表 60ms 级，其余是排队＋传输）；「來」`all_in_one` 26.3 秒；「法」`toc` 56～79 秒／1177 笔；三个搜索请求并行约 2 秒、串行约 5.5 秒。`facet=1` 的额外成本＝响应体从 ~7KB 涨到 65～171KB（gzip），伺服端计算只多 ~15ms；开发容器 ~9KB/s 的慢链路上会放大成 7～19 秒墙钟，真机流量敏感但延迟增加有限。
+
+### 11.7 结果筛选（facets）
+
+首页正文结果上方可折叠的「篩選」面板，仿 CBETA 网页版（藏经／部类／朝代／作译者四维）。
+
+- **联网＝服务端全局过滤（2026-12-05 升级）**：实测 `all_in_one` 虽忽略 `fq`，但**直接字段参数生效**——`canon=T`（5091→1671）、`category=阿含部類`（→63）、`dynasty=唐`（→734，复合值「後秦/姚秦」整串传→170）、`creator=A023393`（→152，**只认 `creators_with_id` 的 A 编号，传人名被忽略**）；组内逗号＝OR（`canon=T&canon=X` 是覆盖只留最后一个，必须 `canon=T,X`），组间＝AND，带筛选不比基础查询慢（念佛 2～6 秒）。**联网勾选走 CBETA 网页的两层流程**：`searchStagedFilters`/`searchActiveFilters` 对应这里的 `_facetSelection`（暂存）／`_appliedFacetSelection`（生效）——点 chip 只改暂存、**不发请求**，按「套用篩選 (N)」按钮才发**一**次带全部参数的请求（`_applyFacetSelection`），避免多条件逐个点各打一次几秒的全域查询；套用成功后 `results`/`nextStart`/`totalFound` 换成服务端过滤结果并**自动收合面板**（网页同行为），「載入更多」带同组参数续页。它**不占用 requestToken**（经目／字典分区不受影响），改用独立 `_facetToken`，新搜索／换模式／清空都会让旧套用失效。「清除篩選」把暂存与生效都清空并重发一次无筛选请求。
+- **chips 计数＝服务端 `facet=1`（2026-12-05 对齐网页端）**：扒了 CBETA 网页 `/mobile/js/app.js` 的 `doSearch`/`doFilteredSearch`——它把 `facet=1` **搭在新搜索与套用筛选的首屏请求同一响应**里回传（分页「載入更多」不带），一次往返同时拿结果与全局计数。我们照做：`fetchSearchBatch(withFacet: true)` 只用于首搜与套用筛选；`buildFacetDataFromServer` 解析 `canon`/`category`/`dynasty`/`creator` 四维（**跳过 `work`**——单字实测 4876 项、占响应体一大半且本 App 不用），计数用 `docs`，creator 条目自带 `creator_id` 顺带建 name→编号映射（比从结果行 `creators_with_id` 累积更完整）。`_serverFacet` 为联网 chips 的第一优先来源，未回来／失败时退回本地统计近似（面板文案区分两者，`FacetData.fromServer`）。代价＝首搜与套用各多 ~65～171KB（gzip）——伺服端算 facet 只要 ~15ms，旧记录「慢 2～6 倍」是本仓库开发容器 ~9KB/s 慢链路的传输假象（见 11.5 复核）。
+- **离线＝本地过滤＋联动剪枝（2026-12-06）**：离线扫描没有服务端入口，勾选后在 `_groupedSearchResults()` 之上做一次 `where`（组内 OR、组间 AND），不重扫、不改 `results`；视图按 `(分组来源 identity, selection identity)` 缓存，选取为空时回传同一实例让缓存命中。卡片仍按 workKey 复用（`_keywordGroupCacheByWork`）。**联动剪枝采用自排除式**（主流搜索面板口径，比 CBETA 网页的"所选组塌缩"更可用）：`buildFacetIndex` 建一次倒排索引（组→值→下标清单，O(n)，按 results 身份缓存，扫描发布换列表才重建），`computeFacetDataContext` 每次点击对每组用「除本组外所有已选条件的下标交集」过滤 posting——**组 G 的候选＝其他条件套完后仍有命中的 G 值**，本组自身不塌缩（选了 T 还能加选 X 组成 OR）。括号计数是上下文计数（比全集计数更贴近"点下去会得到什么"）。**已选但上下文 0 命中的值保留、计 0、灰显**（不静默移除，否则选项凭空消失、结果空白不知原因）；面板保证已选值始终进可见清单（不被「更多」藏起来）。性能：索引一次 O(n)（走 `tracedSync('search.facets')`），点击重算＝一遍 posting 遍历（4800 部约 2.1 万 int，亚毫秒），收起面板零成本。联网不做剪枝——两层流程下暂存期间没有服务端数据可剪，套用后 `_serverFacet` 本身就是筛选上下文的分布（等价全局版）。
+- **候选集的稳定性**：联网套用服务端筛选后返回结果只剩被选维度（选 T 就看不到 X），若 chips 跟着新结果重算会缩成一个、用户无法改选。解法与网页端相同：**套用筛选的请求也带 `facet=1`**，`_serverFacet` 每次整体替换，chips 候选与计数始终来自服务端全局分布（筛选上下文内的）。facet 尚未回来／失败时，`_facetDataFor` 退回本地统计（已载入页近似），联网且已有 server facet 时**不再跑本地 O(n) 统计**。作译者名→A 编号优先取 facet 响应里的 `creator_id`（全量），`_creatorIdRegistry` 跨来源累积兜底。
+- **同名作者聚合（2026-12-06 修）**：`facet.creator` 里同一个 `creator_name` 可能挂多个 `creator_id`（实测 q=一 有 50 个同名不同人：「法藏」= A002450(72)＋A003668(23)＋A032738(1)）。逐条出 chip 会重复显示，`putIfAbsent` 只记第一个编号又会让点选漏掉其余命中（日志实测 chip (72)、套用后 total=72，全局应为 96）。现在 `_creatorsFromServer` 按名字合并（docs 求和、一颗 chip），`creatorIdsByName` 改为 **name→Set<id>**，`serverFilters` 把选中名字的全部编号并入 `creator=` 逗号 OR；`parseCreatorsWithId` 同样收多编号。`facet.pick` 的 note 带上映射后的编号（`creator=法藏(A002450+A003668+A032738)`），日志可核对实际发送的参数。
+- **facet 的取舍（2026-12-05 定案）**：新搜索与套用筛选的首屏请求带 `facet=1`（一次往返、非额外请求；分页不带），chips 计数即服务端全局精确值。11.5 旧记录「facet=1 慢 2～6 倍」已复核为**传输假象**——伺服端码表只有 12～19ms，多出的只是 65～171KB（gzip）响应体；开发容器到 cbdata 的链路实测 ~9KB/s 才显得要几十秒。网页端「筛选秒出」同理：算得便宜＋搭同一次往返＋带宽正常＋热门词有服务端响应缓存（`cache_key`）。
+- **数据来源**：`all_in_one` 每行本来就带 `canon`/`category`/`time_dynasty`/`creators`/`creators_with_id`，`parseSearchResult` 原样存进 `ScriptureSearchResult`（`dynasty=='unknown'` 归零）。线上结果四个维度**全部直读，零解析**（chips 计数与作者 A 编号则来自同响应的 `facet` 区块）。离线结果（只有 `workId`）由 `facetMetaOf` 查内建 `CatalogCache` 补齐：canon 取 work 编号前缀、category 取 `lookupWork().category` **经 `_cleanCategoryName` 提取**（目录原标题是「13 中觀部類 T30a,42…etc.」——带编号前缀与藏号范围后缀，真机日志抓到脏 chip 现场；提取 `^\d+\s+(\S+?部類)` 后与线上 facet 的 `category_name` 词表一致，也消除值含逗号送服务端会被组内 OR 拆坏的隐患。对不上模式退回原值 trim）、dynasty 反查 `dynasties`（dynasty-works），**creators 反查 `CatalogCache.creators` 正表**（`CreatorEntry{name, works[]}`，即侧栏「作譯者」分页同一数据源，名字是规范名——如安世高显示为其正名「安清」，与侧栏一致）。旧实现解析标题 `【…】` byline 的做法已删除：它会漏出朝代（年代表没有「後漢」条目）与碎片（「失譯」剥「譯」剩「失」），真机日志抓到过；正表覆盖 4473 部有作者作品中的 4260 部，缺的（Ba*** 等 213 部）不参与作者维度——宁缺毋脏。经目派生的 `FacetMeta` 用 `Expando` 按结果对象记忆化——扫描每 500ms 重建结果对象，旧实例随 GC 释放，既省重复解析又不钉住上一轮。
+- **默认折叠且不渲染**：`facet_panel.dart` 收起时只 build 一列标题（`_HeaderTile`），chips 树完全不进 build；展开后才跑一次统计（联网优先用 server facet 则零计算；离线建一次倒排索引 + 上下文计算，见上条）。每组默认只列前 8 个值，「更多」每次再放 60 个（离线作译者可达 2000+，一次铺满 Wrap 会把单帧 build 推到秒级；实测 4500+ 结果首次展开 23–36ms、带 chips 树的那一帧 ~100ms）。
+- **出现条件**：已分组结果 ≥2 部，**或已有套用的筛选**（后者保证联网筛成 0～1 部时仍有「清除筛选」入口，不会锁死在空结果）。只有一部且无筛选时不显示——多一列标题会把唯一卡片推出滚动缓存区（小屏实测卡片不 inflate）。套用中（`busy`）标题显示「套用中…」，但 **chips 保持可点**：单字查询要等好几秒，期间用户理应继续改选暂存条件；并发请求由「独立 `_facetToken`（每次套用 ++，旧请求回来发现 token 不符即丢弃）」挡住，不靠不可点防呆。换字／换模式／清空都 `_resetFacetState()`。
+- **耗时日志**：`_groupedSearchResults` 的签名+合并、`_facetDataFor` 的统计、`_filteredSearchResults` 的过滤三条路径各包了 `Stopwatch`，**单次 ≥16ms（一帧预算）才写一行 `perf.log` phase**（label `search.group`／`search.facets`／`search.facetFilter`，带 `took=`/`n=`），低于门槛不写，避免淹掉 2MB 额度；联网套用另有 `search.facetApply`→`search.facetApplied` 一对节点（`dt=`＝服务端带筛选查询时间）。`PerfDiagnostics.enabled` 是编译期常数，不带 `BENCHMARK_LOGS` 的正式包整段被 tree-shaking 移除。面板展开/收起另记 `facet.open`/`facet.close` 操作码，与 `search.submit`→`search.online`/`search.done` 的既有节点对齐即可判断慢在哪段。
+- 入口 `search.facets`／`search.facetFilter` 用 `tracedSync`（编号 `a2`／`a3`），release 模式直接执行原函数。
 
 ---
 
@@ -965,7 +983,7 @@ return scriptureDisplaySettings.showSimplifiedText
 - `dictionary key matches keep simplified candidates`：词典 key 统计与简繁候选；
 - `Goto extracts CBETA citations from surrounding copied text`、首页/离线 Goto 测试：Goto 解析与打开；
 - `offline search ...`：离线全文/经目回退；`offline search scans local volumes incrementally` 验证不需要任何卷动就会一路扫完 70 卷（统计列变成「已找到 70 部、70 卷，共 70 處出現」），且先只渲染前 20 部作品（第 21 部看不到），卷到底才自动放行第二页；
-- `repeat keyword search paints cached results before the API`：第二次同字查询用 `_FullTextSearchCache` 先出结果（API 被 `Completer` 挡住时画面已有结果），并断言 `all_in_one` 请求不带 `facet`；
+- `repeat keyword search paints cached results before the API`：第二次同字查询用 `_FullTextSearchCache` 先出结果（API 被 `Completer` 挡住时画面已有结果）；并按 11.7 的新口径守住 facet——**新搜尋的首頁請求帶 `facet=1`**（`firstPageAskedFacet isTrue`）、**「載入更多」的分頁請求不帶**（`pagedRequestAskedFacet isFalse`）。分頁是靠 mock 回 `num_found=2`（> 已載入 1 筆）讓 `hasMore` 成立、再直接呼叫 `pageState.loadMore()` 觸發的，不捲動也不點按鈕，免得 auto-load 攪動 `keywordRequests` 計數。（舊斷言「完全不帶 facet」是 11.5 決策的殘留，2026-12-05 依使用者決定改成上述口徑。）
 - `catalog section is answered locally without toc request`：经目分区由内建目录直接回答，统计 `/stable/search/toc` 请求数为 0；
 - `homepage searches keyword and catalog concurrently and keeps keyword order`：用 `CatalogCache.debugLoad` 造 11 部测试经目，全文请求还被 `Completer` 挡住时经目分区已经出结果且 `toc` 请求数为 0；全文回来后全文分区保持 API 回传顺序（经目命中不再被拉到前面，两者已在各自分区呈现），以及展开后的分页行数；
 - `keyword search timeout keeps results instead of going offline`：`all_in_one` 抛 `TimeoutException` 时只显示「全文搜尋逾時」，不出现「找不到…」／离线扫描提示，经目分区仍由本地回答；
@@ -1007,6 +1025,7 @@ return scriptureDisplaySettings.showSimplifiedText
 - 用户明确点选的词典候选不再做简繁字体回退；
 - 离线正文连续扫描（isolate 分块、300 ms 合并发布、暂停/恢复、路由转场期间抑制重建）与离线模式下才生效的作品卡片上限（见 11.4）；
 - 线上全文的 `facet` 移除、stale-while-revalidate 快照顶屏，以及「逾时 ≠ 离线故障」的分支与 45 秒上限（见 11.5、11.6）；
+- 正文结果上方的筛选面板（藏经／部类／朝代／作译者），默认折叠不渲染；联网走「暂存＋套用筛选按钮」再发一次带参请求做服务端全局过滤，离线走本地视图过滤（见 11.7）；
 - 首页经目分区改成纯本地回答：内建全量目录 + 本地已储存经卷，全程不发请求，标题固定为「經目搜尋結果」（见 11.6）；
 - 阅读器关键字高亮与卷内搜索锚点；
 - 词表检查脚本与 `厂`/`云` 顺序说明。

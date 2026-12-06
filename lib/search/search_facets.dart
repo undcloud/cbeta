@@ -1,0 +1,736 @@
+/// 結果篩選（facets）。
+///
+/// - **聯網**：候選與計數優先取伺服端 `facet` 區塊（`buildFacetDataFromServer`，
+///   首搜／套用篩選的請求帶 `facet=1`，CBETA 網頁同模型），是**全域精確**值；
+///   facet 尚未回來或失敗時退回本地統計（已載入頁近似）。篩選動作本身由
+///   home_page 重發帶欄位參數的請求做全域過濾（`fq` 被忽略，但
+///   `canon`/`category`/`dynasty`/`creator=A0xxxxx` 有效，組內逗號 OR、組間 AND）。
+/// - **離線**：沒有服務端入口，由本模組從**全部命中**本地統計
+///   （`buildFacetData`）並過濾（`applyFacetSelection`）。
+/// UI 上兩種來源都要誠實標示（`FacetData.fromServer`）。
+library;
+
+import '../common/app_log.dart';
+import '../download/catalog_cache.dart';
+import '../scripture/models.dart';
+import 'search_api.dart';
+
+/// 四個篩選維度。新增只能加在末尾。
+enum FacetGroup { canon, category, dynasty, creator }
+
+/// 一個可點選的篩選值與其命中筆數。
+class FacetOption {
+  const FacetOption(this.value, this.label, this.count);
+
+  /// 比對用的規範值（與結果 metadata 完全相同）。
+  final String value;
+
+  /// 顯示名稱（藏別代碼會換成「大正藏」這類名稱）。
+  final String label;
+
+  /// 已載入結果裡出現的筆數。
+  final int count;
+}
+
+/// 一輪統計的產出。列表按 count 降序、同數按名稱排。
+class FacetData {
+  const FacetData({
+    required this.canons,
+    required this.categories,
+    required this.dynasties,
+    required this.creators,
+    this.creatorIdsByName = const {},
+    this.fromServer = false,
+  });
+
+  static const empty = FacetData(
+    canons: [],
+    categories: [],
+    dynasties: [],
+    creators: [],
+  );
+
+  final List<FacetOption> canons;
+  final List<FacetOption> categories;
+  final List<FacetOption> dynasties;
+  final List<FacetOption> creators;
+
+  /// 作譯者名 → 服務端 A 編號**集合**（`creator=` 只認編號）。
+  ///
+  /// 同一個名字可能對應多個 `creator_id`（實測 q=一 的 facet 裡有 50 個同名
+  /// 不同人：「法藏」有 A002450/A003668/A032738 三條），必須全收——只記第一
+  /// 個會漏掉其餘作品的命中（chip 顯示 (72) 點下去卻應該有 96 部）。
+  /// 離線結果沒有這個欄位，映射不到時在線套用會自動跳過該維度。
+  final Map<String, Set<String>> creatorIdsByName;
+
+  /// true＝來自伺服端 `facet` 區塊的全域精確計數；false＝本地從已載入／
+  /// 已找到結果統計的近似值。面板文案與快取取用都以它分辨。
+  final bool fromServer;
+
+  bool get isEmpty =>
+      canons.isEmpty &&
+      categories.isEmpty &&
+      dynasties.isEmpty &&
+      creators.isEmpty;
+
+  List<FacetOption> optionsOf(FacetGroup group) => switch (group) {
+    FacetGroup.canon => canons,
+    FacetGroup.category => categories,
+    FacetGroup.dynasty => dynasties,
+    FacetGroup.creator => creators,
+  };
+}
+
+/// 使用者的選取：每組多選（組內 OR），組間 AND。
+class FacetSelection {
+  const FacetSelection({
+    this.canons = const {},
+    this.categories = const {},
+    this.dynasties = const {},
+    this.creators = const {},
+  });
+
+  static const empty = FacetSelection();
+
+  final Set<String> canons;
+  final Set<String> categories;
+  final Set<String> dynasties;
+  final Set<String> creators;
+
+  bool get isEmpty =>
+      canons.isEmpty &&
+      categories.isEmpty &&
+      dynasties.isEmpty &&
+      creators.isEmpty;
+
+  bool get isNotEmpty => !isEmpty;
+
+  int get length =>
+      canons.length + categories.length + dynasties.length + creators.length;
+
+  Set<String> valuesOf(FacetGroup group) => switch (group) {
+    FacetGroup.canon => canons,
+    FacetGroup.category => categories,
+    FacetGroup.dynasty => dynasties,
+    FacetGroup.creator => creators,
+  };
+
+  /// 穩定序的簽名，給快取鍵與「已套用」比對用：同選取必得同字串。
+  String get signature {
+    if (isEmpty) return '';
+    return [
+      'c:${_sortedJoin(canons)}',
+      'k:${_sortedJoin(categories)}',
+      'd:${_sortedJoin(dynasties)}',
+      'r:${_sortedJoin(creators)}',
+    ].join('|');
+  }
+
+  static String _sortedJoin(Set<String> values) =>
+      (values.toList()..sort()).join(',');
+
+  /// 轉成服務端請求參數。作譯者選的是人名，必須靠 [creatorIdsByName] 換成
+  /// A 編號；一名多編號（同名不同人）全部併入逗號 OR。映射不到的名字跳過
+  /// （寧可少篩一維，也不能把整個查詢變成 0 筆）。
+  FacetServerFilters serverFilters(Map<String, Set<String>> creatorIdsByName) =>
+      FacetServerFilters(
+        canons: canons,
+        categories: categories,
+        dynasties: dynasties,
+        creatorIds: {
+          for (final name in creators)
+            ...creatorIdsByName[name] ?? const <String>{},
+        },
+      );
+
+  /// 點一下某個值：已選就取消，未選就加入（回傳新物件，本身不可變）。
+  FacetSelection toggled(FacetGroup group, String value) {
+    final current = Set<String>.of(valuesOf(group));
+    if (!current.remove(value)) current.add(value);
+    return switch (group) {
+      FacetGroup.canon => FacetSelection(
+        canons: current,
+        categories: categories,
+        dynasties: dynasties,
+        creators: creators,
+      ),
+      FacetGroup.category => FacetSelection(
+        canons: canons,
+        categories: current,
+        dynasties: dynasties,
+        creators: creators,
+      ),
+      FacetGroup.dynasty => FacetSelection(
+        canons: canons,
+        categories: categories,
+        dynasties: current,
+        creators: creators,
+      ),
+      FacetGroup.creator => FacetSelection(
+        canons: canons,
+        categories: categories,
+        dynasties: dynasties,
+        creators: current,
+      ),
+    };
+  }
+}
+
+/// 一筆結果的篩選用 metadata（已拆好作譯者）。
+class FacetMeta {
+  const FacetMeta({
+    required this.canon,
+    required this.category,
+    required this.dynasty,
+    required this.creators,
+    this.creatorIdsByName = const {},
+  });
+
+  static const empty = FacetMeta(
+    canon: '',
+    category: '',
+    dynasty: '',
+    creators: [],
+  );
+
+  final String canon;
+  final String category;
+  final String dynasty;
+  final List<String> creators;
+
+  /// 作譯者名 → A 編號集合（來自線上 `creators_with_id`；離線經目沒有編號，空表）。
+  final Map<String, Set<String>> creatorIdsByName;
+
+  bool get isEmpty =>
+      canon.isEmpty && category.isEmpty && dynasty.isEmpty && creators.isEmpty;
+}
+
+/// `creators_with_id`（「佛陀耶舍(A000439);竺佛念(A000435)」）→ 名→編號集合。
+/// 沒有編號括號的名字直接跳過。
+Map<String, Set<String>> parseCreatorsWithId(String raw) {
+  if (raw.trim().isEmpty) return const {};
+  final map = <String, Set<String>>{};
+  for (final match in _creatorIdPattern.allMatches(raw)) {
+    final name = match.group(1)!.trim();
+    final id = match.group(2)!;
+    if (name.isNotEmpty) map.putIfAbsent(name, () => <String>{}).add(id);
+  }
+  return map;
+}
+
+final _creatorIdPattern = RegExp(r'([^;(；]+)[（(](A\d+)[)）]');
+
+/// 藏別代碼 → 名稱。取自 CBETA `facet.canon` 的 `canon_name`，
+/// 缺漏時退回顯示代碼本身（例如 work 前綴推出来的少見代碼）。
+const canonDisplayNames = <String, String>{
+  'T': '大正藏',
+  'X': '新纂卍續藏',
+  'B': '大藏經補編',
+  'J': '嘉興藏',
+  'Y': '印順法師集',
+  'D': '國圖善本佛典',
+  'TX': '太虛大師集',
+  'G': '佛教大藏經',
+  'YP': '演培法師全集',
+  'GA': '佛寺志彙刊',
+  'ZW': '藏外佛教文獻',
+  'L': '乾隆藏',
+  'P': '永樂北藏',
+  'CC': 'CBETA 選集',
+  'C': '中華藏',
+  'N': '南傳大藏經',
+  'LC': '呂澂著作集',
+  'A': '趙城金藏',
+  'F': '房山石經',
+  'K': '高麗藏',
+  'U': '洪武南藏',
+  'ZS': '正史佛教資料',
+  'M': '卍正藏',
+  'GB': '佛寺志叢刊',
+  'I': '北朝佛拓百品',
+  'Ro': '日本續藏經',
+};
+
+String canonDisplayName(String code) => canonDisplayNames[code] ?? code;
+
+/// 經目派生的查表（work→朝代、work→作譯者）。只在需要補離線結果 metadata
+/// 時建一次（幾十 KB）；經目重載後來源 list／map 身分改變才重建。
+class _CatalogFacetIndex {
+  Map<String, String>? _dynastyByWork;
+  List<DynastyEntry>? _dynastySource;
+  Map<String, List<String>>? _creatorsByWork;
+  Map<String, CreatorEntry>? _creatorsSource;
+
+  void _ensureDynasties(List<DynastyEntry> source) {
+    if (_dynastyByWork != null && identical(source, _dynastySource)) return;
+    final byWork = <String, String>{};
+    for (final entry in source) {
+      for (final work in entry.works) {
+        byWork.putIfAbsent(work.work, () => entry.name);
+      }
+    }
+    _dynastyByWork = byWork;
+    _dynastySource = source;
+  }
+
+  Map<String, String> dynastyByWork(List<DynastyEntry> source) {
+    _ensureDynasties(source);
+    return _dynastyByWork!;
+  }
+
+  /// work → 作譯者規範名清單，直接反查 `creators-by-strokes` 正表
+  /// （`CreatorEntry{name, works[]}`）。
+  ///
+  /// 不再解析標題 `【…】` byline：那要剝朝代（「後漢」不在年代表 token 裡就會
+  /// 漏成作者）、剝「譯／編」後綴（「失譯」會剩碎片「失」），實測離線 chips
+  /// 混進過「後漢／失」。正表覆蓋 4473 部有作者作品中的 4260 部，缺的
+  /// （Ba*** 國圖善本等 213 部）乾脆不参与作者維度——寧可少選項，不要髒值。
+  Map<String, List<String>> creatorsByWork(Map<String, CreatorEntry> source) {
+    if (_creatorsByWork != null && identical(source, _creatorsSource)) {
+      return _creatorsByWork!;
+    }
+    final byWork = <String, List<String>>{};
+    for (final entry in source.values) {
+      for (final work in entry.works) {
+        final names = byWork.putIfAbsent(work.work, () => <String>[]);
+        // 同名出現在多個 CreatorEntry（別名條目）時只記一次，避免計數膨脹。
+        if (!names.contains(entry.name)) names.add(entry.name);
+      }
+    }
+    _creatorsByWork = byWork;
+    _creatorsSource = source;
+    return byWork;
+  }
+}
+
+_CatalogFacetIndex _catalogIndex = _CatalogFacetIndex();
+
+/// 結果物件 → 經目派生 metadata 的記憶化。
+///
+/// 掃描期間結果物件會隨 revision 重建（`_MergedWork.resultFor`），舊實例失去
+/// 引用後跟著回收，所以用 [Expando] 而不是 Map：既不會把上一輪的幾千筆釘在
+/// 記憶體裡，也不必每 500ms 發布都重拆一次 `【姚秦 佛陀耶舍 共 竺佛念 譯】`。
+/// 線上結果欄位直讀、無需解析，不進這個快取。
+final _catalogMetaCache = Expando<FacetMeta>('facetCatalogMeta');
+
+/// 取得一筆結果的篩選 metadata。
+///
+/// 線上結果自己帶齊四個欄位，直接讀；離線結果（只有 `workId`）才查內建經目。
+/// [useCatalog] 關掉時完全跳過經目查詢（經目未載入或測試環境）。
+///
+/// 篩選是 AND：缺 metadata 的作品在該組有選取時會被過濾掉，這是預期行為
+/// （篩選結果是「確定符合條件的作品」，不是「可能符合」）。
+FacetMeta facetMetaOf(ScriptureSearchResult result, {bool useCatalog = true}) {
+  if (result.canon.isNotEmpty ||
+      result.category.isNotEmpty ||
+      result.dynasty.isNotEmpty ||
+      result.creators.isNotEmpty) {
+    return FacetMeta(
+      canon: result.canon,
+      category: result.category,
+      dynasty: result.dynasty,
+      creators: splitCreatorNames(result.creators),
+      creatorIdsByName: parseCreatorsWithId(result.creatorsWithId),
+    );
+  }
+  if (!useCatalog) return FacetMeta.empty;
+  final work = result.workId;
+  if (work.isEmpty) return FacetMeta.empty;
+  final cached = _catalogMetaCache[result];
+  if (cached != null) return cached;
+  final cache = CatalogCache.instance;
+  final entry = cache.lookupWork(work);
+  final dynasties = cache.dynasties;
+  final dynasty = dynasties.isEmpty
+      ? ''
+      : _catalogIndex.dynastyByWork(dynasties)[work] ?? '';
+  final creatorsMap = cache.creators;
+  final creatorNames = creatorsMap.isEmpty
+      ? const <String>[]
+      : _catalogIndex.creatorsByWork(creatorsMap)[work] ?? const <String>[];
+  if (entry == null && dynasty.isEmpty && creatorNames.isEmpty) {
+    return FacetMeta.empty;
+  }
+  final meta = FacetMeta(
+    // 經目沒有獨立的藏別欄位；CBETA 的 work 編號前綴就是藏別代碼。
+    canon: _canonCodeOfWork(work),
+    category: _cleanCategoryName(entry?.category ?? ''),
+    dynasty: dynasty,
+    creators: creatorNames,
+  );
+  _catalogMetaCache[result] = meta;
+  return meta;
+}
+
+/// 經目目錄節點標題 → 乾淨部類名。
+///
+/// `departmentForWork` 給的是 `category.json` 的原標題，形如
+/// 「13 中觀部類 T30a,42,45,85, X46,54 etc.」（真機日誌抓到现场：離線 chips
+/// 整串顯示，且值含逗號，萬一送進 `category=` 會被組內 OR 拆壞）。
+/// 線上 facet 的 `category_name` 是乾淨的「中觀部類」，這裡提取同名單一格式，
+/// 讓離線 chips 與線上詞表一致。對不上模式的退回原值 trim，不發明文。
+String _cleanCategoryName(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return '';
+  final match = _categoryNamePattern.firstMatch(text);
+  return match?.group(1)?.trim() ?? text;
+}
+
+final _categoryNamePattern = RegExp(r'^\d+\s+(\S+?部類)');
+
+/// `T0001` → `T`、`TX0001` → `TX`（兩字母藏代碼優先，否則取首字母）。
+String _canonCodeOfWork(String work) {
+  final match = RegExp(r'^([A-Za-z]+)').matchAsPrefix(work);
+  final code = match?.group(1)?.toUpperCase() ?? '';
+  if (code.isEmpty) return '';
+  if (code.length >= 2 && canonDisplayNames.containsKey(code.substring(0, 2))) {
+    return code.substring(0, 2);
+  }
+  return code.substring(0, 1);
+}
+
+/// API 的 `creators` 以逗號分隔（「佛陀耶舍,竺佛念」），直接拆。
+List<String> splitCreatorNames(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return const [];
+  final parts = text
+      .split(RegExp(r'[,;、]'))
+      .map((part) => part.trim())
+      .where((part) => part.isNotEmpty)
+      .toList();
+  return parts.length <= 1 ? [text] : parts;
+}
+
+/// 把伺服端 `facet` 區塊解成精確的全域計數（CBETA 網頁端同一來源）。
+///
+/// 只取四個用到的維度，**跳過 `work`**（單字查詢實測 4876 項、佔回應體一大半，
+/// 本 App 不用）。計數用 `docs`（命中作品數），與網頁端 chip 的口径一致。
+///
+/// **creator 按名字聚合**：同一個名字可能掛多個 `creator_id`（實測 q=一 有
+/// 50 個同名不同人，如「法藏」= A002450(72)＋A003668(23)＋A032738(1)），
+/// 逐條出 chip 會重複顯示、`putIfAbsent` 又只記第一個編號，點下去漏掉其餘
+/// 命中。聚合後一個名字一顆 chip，計數求和、編號全收（套用時逗號 OR）。
+FacetData? buildFacetDataFromServer(Map<String, dynamic>? facetRaw) {
+  if (facetRaw == null) return null;
+  return FacetData(
+    canons: _fromServer(
+      facetRaw['canon'],
+      value: (e) => '${e['canon'] ?? ''}',
+      label: (e) {
+        final name = '${e['canon_name'] ?? ''}';
+        return name.isEmpty ? '${e['canon'] ?? ''}' : name;
+      },
+    ),
+    categories: _fromServer(
+      facetRaw['category'],
+      value: (e) => '${e['category_name'] ?? ''}',
+      label: (e) => '${e['category_name'] ?? ''}',
+    ),
+    dynasties: _fromServer(
+      facetRaw['dynasty'],
+      value: (e) => '${e['dynasty'] ?? ''}',
+      label: (e) => '${e['dynasty'] ?? ''}',
+    ),
+    creators: _creatorsFromServer(facetRaw['creator']),
+    creatorIdsByName: _creatorIdsFromServer(facetRaw['creator']),
+    fromServer: true,
+  );
+}
+
+/// 同名 creator 條目合併：docs 求和，按聚合後的計數重排。
+List<FacetOption> _creatorsFromServer(Object? raw) {
+  if (raw is! List) return const [];
+  final counts = <String, int>{};
+  for (final entry in raw) {
+    if (entry is! Map<String, dynamic>) continue;
+    final name = '${entry['creator_name'] ?? ''}';
+    if (name.isEmpty) continue;
+    counts[name] =
+        (counts[name] ?? 0) + ((entry['docs'] as num?)?.toInt() ?? 0);
+  }
+  final options = [
+    for (final e in counts.entries) FacetOption(e.key, e.key, e.value),
+  ];
+  options.sort((left, right) {
+    final byCount = right.count.compareTo(left.count);
+    return byCount != 0 ? byCount : left.label.compareTo(right.label);
+  });
+  return options;
+}
+
+Map<String, Set<String>> _creatorIdsFromServer(Object? raw) {
+  if (raw is! List) return const {};
+  final map = <String, Set<String>>{};
+  for (final entry in raw) {
+    if (entry is! Map<String, dynamic>) continue;
+    final name = '${entry['creator_name'] ?? ''}';
+    final id = '${entry['creator_id'] ?? ''}';
+    if (name.isEmpty || id.isEmpty) continue;
+    map.putIfAbsent(name, () => <String>{}).add(id);
+  }
+  return map;
+}
+
+List<FacetOption> _fromServer(
+  Object? raw, {
+  required String Function(Map<String, dynamic> entry) value,
+  required String Function(Map<String, dynamic> entry) label,
+}) {
+  if (raw is! List) return const [];
+  final options = <FacetOption>[];
+  for (final entry in raw) {
+    if (entry is! Map<String, dynamic>) continue;
+    final key = value(entry);
+    if (key.isEmpty) continue;
+    options.add(
+      FacetOption(key, label(entry), (entry['docs'] as num?)?.toInt() ?? 0),
+    );
+  }
+  options.sort((left, right) {
+    final byCount = right.count.compareTo(left.count);
+    return byCount != 0 ? byCount : left.label.compareTo(right.label);
+  });
+  return options;
+}
+
+/// 統計四個維度的命中數。O(結果數)，只在面板展開且結果變動時跑。
+FacetData buildFacetData(
+  List<ScriptureSearchResult> results, {
+  bool useCatalog = true,
+}) => AppLog.tracedSync('search.facets', () {
+  final canonCounts = <String, int>{};
+  final categoryCounts = <String, int>{};
+  final dynastyCounts = <String, int>{};
+  final creatorCounts = <String, int>{};
+  final creatorIds = <String, Set<String>>{};
+  for (final result in results) {
+    final meta = facetMetaOf(result, useCatalog: useCatalog);
+    if (meta.isEmpty) continue;
+    if (meta.canon.isNotEmpty) {
+      canonCounts[meta.canon] = (canonCounts[meta.canon] ?? 0) + 1;
+    }
+    if (meta.category.isNotEmpty) {
+      categoryCounts[meta.category] = (categoryCounts[meta.category] ?? 0) + 1;
+    }
+    if (meta.dynasty.isNotEmpty) {
+      dynastyCounts[meta.dynasty] = (dynastyCounts[meta.dynasty] ?? 0) + 1;
+    }
+    for (final creator in meta.creators) {
+      creatorCounts[creator] = (creatorCounts[creator] ?? 0) + 1;
+      final ids = meta.creatorIdsByName[creator];
+      if (ids != null) {
+        creatorIds.putIfAbsent(creator, () => <String>{}).addAll(ids);
+      }
+    }
+  }
+  return FacetData(
+    canons: _sortedOptions(canonCounts, canonDisplayName),
+    categories: _sortedOptions(categoryCounts, null),
+    dynasties: _sortedOptions(dynastyCounts, null),
+    creators: _sortedOptions(creatorCounts, null),
+    creatorIdsByName: creatorIds,
+  );
+});
+
+List<FacetOption> _sortedOptions(
+  Map<String, int> counts,
+  String Function(String value)? labelOf,
+) {
+  if (counts.isEmpty) return const [];
+  final options = [
+    for (final entry in counts.entries)
+      FacetOption(
+        entry.key,
+        labelOf == null ? entry.key : labelOf(entry.key),
+        entry.value,
+      ),
+  ];
+  options.sort((left, right) {
+    final byCount = right.count.compareTo(left.count);
+    return byCount != 0 ? byCount : left.label.compareTo(right.label);
+  });
+  return options;
+}
+
+/// 離線聯動剪枝的倒排索引：組 → 值 → 命中下標清單（按 results 順序追加）。
+///
+/// 建一次 O(n)，由 home_page 按 results 身分快取；點選後重算候選只要走
+/// 一遍 posting 清單（4800 部約 2.1 萬個 int），亞毫秒級，掃描發布幀不受
+/// 影響。記憶體 ≈ 條目數 × 4B ＋ Map 攤銷（幾百 KB），`_resetFacetState`
+/// 與結果集更換時重建。
+class FacetIndex {
+  const FacetIndex(this.count, this.postings, this.creatorIdsByName);
+
+  /// 參與統計的結果數（下標 0..count-1；缺 metadata 的筆不進任何 posting，
+  /// 但計入全集）。
+  final int count;
+  final Map<FacetGroup, Map<String, List<int>>> postings;
+  final Map<String, Set<String>> creatorIdsByName;
+}
+
+/// 建離線分面倒排索引（含作者 name→A 編號映射）。
+FacetIndex buildFacetIndex(List<ScriptureSearchResult> results) =>
+    AppLog.tracedSync('search.facets', () {
+      final postings = <FacetGroup, Map<String, List<int>>>{
+        for (final group in FacetGroup.values) group: <String, List<int>>{},
+      };
+      final creatorIds = <String, Set<String>>{};
+      for (var i = 0; i < results.length; i++) {
+        final meta = facetMetaOf(results[i]);
+        if (meta.canon.isNotEmpty) {
+          postings[FacetGroup.canon]!.putIfAbsent(meta.canon, () => []).add(i);
+        }
+        if (meta.category.isNotEmpty) {
+          postings[FacetGroup.category]!
+              .putIfAbsent(meta.category, () => [])
+              .add(i);
+        }
+        if (meta.dynasty.isNotEmpty) {
+          postings[FacetGroup.dynasty]!
+              .putIfAbsent(meta.dynasty, () => [])
+              .add(i);
+        }
+        for (final creator in meta.creators) {
+          postings[FacetGroup.creator]!.putIfAbsent(creator, () => []).add(i);
+          final ids = meta.creatorIdsByName[creator];
+          if (ids != null) {
+            creatorIds.putIfAbsent(creator, () => <String>{}).addAll(ids);
+          }
+        }
+      }
+      return FacetIndex(results.length, postings, creatorIds);
+    });
+
+/// 聯動剪枝的產出：候選集 + 全部已選條件一起套用後的命中數。
+class FacetContextResult {
+  const FacetContextResult(this.data, this.matchedCount);
+
+  final FacetData data;
+
+  /// 實際要渲染的清單長度（含自身組的完整 AND 交集）。
+  final int matchedCount;
+}
+
+/// 依目前選取算「聯動剪枝後」的候選集（自排除式，主流搜索面板口径）。
+///
+/// 組 G 的候選＝套用「除 G 以外所有已選條件」後仍有命中的值，括號計數是
+/// 該上下文下的命中數（未選任何條件時即全集，與 `buildFacetData` 同口径）。
+/// 每個組都保留自己的已選值——所以選了「大正藏」後藏經組不會塌縮掉 X，
+/// 還能加選組成組內 OR；其他組則被剪到與大正藏有交集的值。
+///
+/// 已選但在上下文裡 0 命中的值**保留並計 0**（面板灰顯 (0)），再點一次
+/// 取消；靜默移除會讓選項憑空消失、結果空白卻不知原因。
+FacetContextResult computeFacetDataContext(
+  FacetIndex index,
+  FacetSelection selection,
+) {
+  final options = <FacetGroup, List<FacetOption>>{};
+  for (final group in FacetGroup.values) {
+    // 自排除：算 G 組候選時無視 G 自己的選取。
+    final ctx = _contextOf(index, selection, group);
+    final picked = selection.valuesOf(group);
+    final list = <FacetOption>[];
+    index.postings[group]!.forEach((value, indices) {
+      // ctx==null＝沒有其他條件限制，計數直接是 posting 長度，不必掃。
+      var count = 0;
+      if (ctx == null) {
+        count = indices.length;
+      } else {
+        for (final i in indices) {
+          if (ctx.contains(i)) count++;
+        }
+      }
+      if (count > 0 || picked.contains(value)) {
+        list.add(FacetOption(value, _facetValueLabel(group, value), count));
+      }
+    });
+    list.sort((left, right) {
+      final byCount = right.count.compareTo(left.count);
+      return byCount != 0 ? byCount : left.label.compareTo(right.label);
+    });
+    options[group] = list;
+  }
+  final fullCtx = _contextOf(index, selection, null);
+  return FacetContextResult(
+    FacetData(
+      canons: options[FacetGroup.canon]!,
+      categories: options[FacetGroup.category]!,
+      dynasties: options[FacetGroup.dynasty]!,
+      creators: options[FacetGroup.creator]!,
+      creatorIdsByName: index.creatorIdsByName,
+    ),
+    fullCtx == null ? index.count : fullCtx.length,
+  );
+}
+
+String _facetValueLabel(FacetGroup group, String value) =>
+    group == FacetGroup.canon ? canonDisplayName(value) : value;
+
+/// 除 [exclude] 外各組已選條件的下標交集（組內併集＝OR、組間交集＝AND）；
+/// 沒有任何限制時回 null（＝全集，呼叫端省掉逐個判定的開銷）。
+Set<int>? _contextOf(
+  FacetIndex index,
+  FacetSelection selection,
+  FacetGroup? exclude,
+) {
+  Set<int>? ctx;
+  for (final group in FacetGroup.values) {
+    if (group == exclude) continue;
+    final picked = selection.valuesOf(group);
+    if (picked.isEmpty) continue;
+    final hits = <int>{};
+    final table = index.postings[group]!;
+    for (final value in picked) {
+      final list = table[value];
+      if (list != null) hits.addAll(list);
+    }
+    ctx = ctx == null ? hits : ctx.intersection(hits);
+    if (ctx.isEmpty) return const <int>{};
+  }
+  return ctx;
+}
+
+/// 依選取過濾結果。組內 OR、組間 AND；某組沒選就不參與判斷。
+///
+/// 選取為空時**原樣回傳同一個 list 實例**，讓呼叫端的 `identical` 快取命中。
+/// 過濾後的列表只複製指針，結果物件不動，卡片快取仍按 workKey 復用。
+List<ScriptureSearchResult> applyFacetSelection(
+  List<ScriptureSearchResult> results,
+  FacetSelection selection, {
+  bool useCatalog = true,
+}) {
+  if (selection.isEmpty) return results;
+  return AppLog.tracedSync('search.facetFilter', () {
+    final filtered = <ScriptureSearchResult>[];
+    for (final result in results) {
+      if (_matches(facetMetaOf(result, useCatalog: useCatalog), selection)) {
+        filtered.add(result);
+      }
+    }
+    return filtered;
+  });
+}
+
+bool _matches(FacetMeta meta, FacetSelection selection) {
+  if (selection.canons.isNotEmpty && !selection.canons.contains(meta.canon)) {
+    return false;
+  }
+  if (selection.categories.isNotEmpty &&
+      !selection.categories.contains(meta.category)) {
+    return false;
+  }
+  if (selection.dynasties.isNotEmpty &&
+      !selection.dynasties.contains(meta.dynasty)) {
+    return false;
+  }
+  if (selection.creators.isNotEmpty &&
+      !meta.creators.any(selection.creators.contains)) {
+    return false;
+  }
+  return true;
+}
+
+/// 測試用：清掉經目派生的索引快取，避免案例間互相污染。
+void debugResetFacetCaches() {
+  _catalogIndex = _CatalogFacetIndex();
+}

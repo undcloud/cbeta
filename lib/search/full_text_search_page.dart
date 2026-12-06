@@ -12,6 +12,7 @@ import '../search/search_input.dart';
 import '../settings/display_settings.dart';
 import '../reader/reader_page.dart';
 import 'search_api.dart';
+import 'search_facets.dart';
 import '../settings/display_settings_ui.dart';
 import '../widgets/display_text.dart';
 import '../widgets/result_widgets.dart';
@@ -32,6 +33,7 @@ class FullTextSearchSnapshot {
     required this.totalFound,
     required this.totalTermHits,
     this.hasMore = false,
+    this.facet,
   });
 
   final List<ScriptureSearchResult> results;
@@ -39,6 +41,10 @@ class FullTextSearchSnapshot {
   final int totalFound;
   final int totalTermHits;
   final bool hasMore;
+
+  /// 該次請求（新搜尋／套用篩選的首页）回傳的全域分面計數；分頁請求沒有。
+  /// 命中快取時直接頂回，面板才不會在第二次查同一字時退回近似值。
+  final FacetData? facet;
 }
 
 class FullTextSearchCache {
@@ -47,11 +53,17 @@ class FullTextSearchCache {
 
   static final Map<String, FullTextSearchSnapshot> _snapshots = {};
 
-  static String _key(String query, bool offline) =>
-      '${offline ? 'offline' : 'online'}:$query';
+  /// `filterKey`＝篩選簽名（未篩選為空字串）：帶篩選的快照與無篩選的必須
+  /// 分開存，否則套用篩選回來的 20 筆會被下一次同字查詢當成完整結果頂屏。
+  static String _key(String query, bool offline, String filterKey) =>
+      '${offline ? 'offline' : 'online'}:$query|$filterKey';
 
-  static FullTextSearchSnapshot? get(String query, {required bool offline}) {
-    final key = _key(query, offline);
+  static FullTextSearchSnapshot? get(
+    String query, {
+    required bool offline,
+    String filterKey = '',
+  }) {
+    final key = _key(query, offline, filterKey);
     final snapshot = _snapshots.remove(key);
     if (snapshot == null) return null;
     _snapshots[key] = snapshot;
@@ -66,8 +78,10 @@ class FullTextSearchCache {
     required int totalFound,
     required int totalTermHits,
     bool hasMore = false,
+    String filterKey = '',
+    FacetData? facet,
   }) {
-    final key = _key(query, offline);
+    final key = _key(query, offline, filterKey);
     _snapshots.remove(key);
     _snapshots[key] = FullTextSearchSnapshot(
       results: List.unmodifiable(results),
@@ -75,14 +89,18 @@ class FullTextSearchCache {
       totalFound: totalFound,
       totalTermHits: totalTermHits,
       hasMore: hasMore,
+      facet: facet,
     );
     while (_snapshots.length > maxSnapshots) {
       _snapshots.remove(_snapshots.keys.first);
     }
   }
 
-  static void forget(String query, {required bool offline}) =>
-      _snapshots.remove(_key(query, offline));
+  static void forget(
+    String query, {
+    required bool offline,
+    String filterKey = '',
+  }) => _snapshots.remove(_key(query, offline, filterKey));
 
   static void debugReset() => _snapshots.clear();
 }

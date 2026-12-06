@@ -275,10 +275,14 @@ List<ScriptureSearchResult> _mergeResultsByWork(
   final passages = <String, List<ScripturePassage>>{};
   final pending = <String, List<OfflineHit>>{};
   final hitCounts = <String, int>{};
+  // 篩選用的 metadata：同一部作品的藏別／部類／朝代／作譯者必然相同，取
+  // 首次出現那筆即可（漏帶會讓跨卷合併後的線上結果篩不到任何維度）。
+  final facets = <String, ScriptureSearchResult>{};
   for (final result in results) {
     final key = resultWorkKey(result);
     final bucket = passages[key];
     workIds.putIfAbsent(key, () => result.workId);
+    facets.putIfAbsent(key, () => result);
     pending.putIfAbsent(key, () => <OfflineHit>[]).addAll(result.pendingHits);
     hitCounts[key] = (hitCounts[key] ?? 0) + result.hitCount;
     if (bucket == null) {
@@ -300,6 +304,11 @@ List<ScriptureSearchResult> _mergeResultsByWork(
         workId: workIds[key]!,
         pendingHits: pending[key]!,
         hitCount: hitCounts[key] ?? 0,
+        canon: facets[key]!.canon,
+        category: facets[key]!.category,
+        dynasty: facets[key]!.dynasty,
+        creators: facets[key]!.creators,
+        creatorsWithId: facets[key]!.creatorsWithId,
       ),
   ];
 }

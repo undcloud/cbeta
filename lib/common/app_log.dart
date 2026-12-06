@@ -982,6 +982,8 @@ class AppLog {
     // h／a／w／f／i／t／u：其餘模組入口
     'home.search': 'h1',
     'search.fetchBatch': 'a1',
+    'search.facets': 'a2',
+    'search.facetFilter': 'a3',
     'picker.json': 'w1',
     'dictionary.search': 'f1',
     'dictionary.warm': 'f2',

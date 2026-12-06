@@ -191,11 +191,29 @@ class ScriptureSearchResult {
     this.workId = '',
     this.pendingHits = const [],
     this.hitCount = 0,
+    this.canon = '',
+    this.category = '',
+    this.dynasty = '',
+    this.creators = '',
+    this.creatorsWithId = '',
   });
 
   final String title;
   final String description;
   final List<ScripturePassage> passages;
+
+  /// 結果篩選（facets）用的作品 metadata：藏別代碼（T/X/…）、部類、
+  /// 朝代、作譯者（逗號分隔）。線上來自 `all_in_one` 列、離線由經目補齊；
+  /// 缺資料時為空字串，該筆不参与對應維度的統計。
+  final String canon;
+  final String category;
+  final String dynasty;
+  final String creators;
+
+  /// 線上列的 `creators_with_id`（「佛陀耶舍(A000439);竺佛念(A000435)」）。
+  /// 服務端篩選的 `creator=` 參數只認 A 編號，人名會被忽略，因此要保留原始
+  /// 字串供解析；離線結果沒有這個欄位。
+  final String creatorsWithId;
 
   /// 離線分組的作品 id；正文尚未展開時仍要能認得是哪一部經。
   final String workId;
@@ -217,5 +235,10 @@ class ScriptureSearchResult {
         passages: resolved,
         workId: workId,
         hitCount: hitCount,
+        canon: canon,
+        category: category,
+        dynasty: dynasty,
+        creators: creators,
+        creatorsWithId: creatorsWithId,
       );
 }

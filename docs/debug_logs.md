@@ -259,6 +259,8 @@ tick）才倒成一輪 `event=call` 列，匯入結束時再倒一次；`event=t
 | `r1` | `reader.loadJuan` | `lib/reader/reader_page.dart` | 閱讀器取卷 |
 | `h1` | `home.search` | `lib/home/home_page.dart` | 首頁搜尋調度 |
 | `a1` | `search.fetchBatch` | `lib/search/search_api.dart` | 全文請求 |
+| `a2` | `search.facets` | `lib/search/search_facets.dart` | 本地分面統計（離線面板展開時；聯網已有伺服端 facet 則跳過。同步入口 `tracedSync`） |
+| `a3` | `search.facetFilter` | 同上 | 依選取過濾結果（同步入口 `tracedSync`） |
 | `w1` | `picker.json` | `lib/work_picker/work_picker_page.dart` | 經目／選單 JSON 快取 |
 | `f1` | `dictionary.search` | `lib/dictionary/fodict_service.dart` | 詞典查詢 |
 | `f2` | `dictionary.warm` | 同上 | 詞典索引預熱 |
@@ -273,6 +275,7 @@ tick）才倒成一輪 `event=call` 列，匯入結束時再倒一次；`event=t
 | `app.pause` / `app.resume` | App 切到背景 / 回到前景 |
 | `panel.open` | 開啟下載／離線資料面板 |
 | `search` / `search.more` / `search.retry` | 首頁搜尋、載入更多、重試 |
+| `facet.open` / `facet.close` / `facet.pick` / `facet.apply` / `facet.clear` | 展開／收起篩選面板、暫存點選（`note` 記 `組=值+`／`組=值-` 區分選中／取消，作者維度再附映射後的編號 `creator=法藏(A002450|A003668)`）、按「套用篩選」發起全域重查（`note` 記選取數）、清除篩選 |
 | `goto` | 首頁 Goto |
 | `catalog.open` | 開啟經目查詢結果 |
 | `workpick` / `reader.workpick` | 首頁／閱讀器選擇佛經 |
@@ -710,6 +713,21 @@ ms,kind,label,rss_mb,peak_mb,detail
 `search.scroll`，點開某部經展開命中時標 `search.expand` / `search.expand.done`
 ——這兩個是「上下滑不動」最常被怪罪的動作，`at=` 對得上就能立刻判斷。`search.scroll` 只在開始捲動時標
 一次（節流 2 秒），本身不做任何運算，不會干擾量測。
+
+**build 路上的同步重活（篩選／分組）**：`search.group`（`groupResultsByWork`
+＋位置簽名）、`search.facets`（面板展開時的四維統計）、`search.facetFilter`
+（依選取過濾）。這三個只在**單次耗時 ≥16ms（一幀預算）**時才寫一列 `phase`
+並帶 `took=`、`n=`（結果數），低於門檻不寫，免得把額度淹掉。所以：
+- 看不到這三個 label ＝ 分組／篩選每幀都在預算內，不是變慢的原因；
+- 看到 `search.facets`/`search.facetFilter` 的 `took=` 很大 ＝ 面板展開時的
+  統計／過濾在拖幀（離線結果要查經目補 metadata，這是最可能變慢的一條）；
+- 看到 `search.group` 的 `took=` 很大 ＝ 線上結果數多、每批都在重併分組。
+
+**聯網篩選＝暫存＋套用後服務端重查**：點 chip 只改暫存選取（不發請求）；按
+「套用篩選」按鈕後發**一筆**帶欄位參數＋`facet=1` 的請求，節點
+`search.facetApply`（送出，`sel=` 選取數）→ `search.facetApplied`（套用完成，
+`results=`/`total=`）。它**不佔用 requestToken**，經目／字典不受影響；一段
+`facetApply→facetApplied` 的 `dt=` 就是伺服端帶篩選的查詢時間。
 
 判讀要點：
 
