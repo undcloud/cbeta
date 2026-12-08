@@ -132,6 +132,10 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   Timer? _anchorFlushTimer;
 
   bool didScrollToMatch = false;
+
+  /// 固定標題點擊次數：奇數次跳卷首、偶數次跳卷末。
+  /// 只放 State，不寫 SharedPreferences，退出頁面即釋放。
+  int _headerTapCount = 0;
   bool showSearchNavigation = true;
   bool showLocalSearch = false;
   String localSearchQuery = '';
@@ -634,6 +638,8 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     localSearchRanges = const [];
     _selectedContentText = '';
     _pendingScrollAnchor = null;
+    // 換卷／換經後重新進入卷首視角，標題點擊從「跳開頭」重新起算。
+    _headerTapCount = 0;
   }
 
   /// 區塊 `Text` 元素的渲染節點是外層 `RenderMouseRegion`，
@@ -849,6 +855,36 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
         onDone: () => didScrollToMatch = true,
       ),
     );
+  }
+
+  /// 點固定標題（經名）：奇數次捲到卷首、偶數次捲到卷末。
+  /// jumpTo 屬程式化捲動，不會觸發 UserScrollNotification，
+  /// 不影響關鍵字搜尋的命中位移解析（resolveSearchTargetOffset 路徑不動）。
+  void _onHeaderTap() {
+    if (!readerScrollController.hasClients) return;
+    // 作廢在途的命中捲動重試，避免與跳首／跳尾互相拉扯。
+    _scrollRequestId++;
+    _headerTapCount++;
+    if (_headerTapCount.isOdd) {
+      readerScrollController.jumpTo(0);
+    } else {
+      _jumpToReaderEnd(6);
+    }
+    _scheduleReadingAnchorFlush();
+  }
+
+  /// Lazy 列表的 maxScrollExtent 會隨下方區塊陸續排版而增長，
+  /// 一次 jumpTo 可能停在估算底部之前；post-frame 按新邊界補跳直到貼底。
+  void _jumpToReaderEnd(int retries) {
+    if (!mounted || !readerScrollController.hasClients) return;
+    final position = readerScrollController.position;
+    if (position.pixels >= position.maxScrollExtent - 1) return;
+    position.jumpTo(position.maxScrollExtent);
+    if (retries <= 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !readerScrollController.hasClients) return;
+      _jumpToReaderEnd(retries - 1);
+    });
   }
 
   void _scheduleReaderScroll(_ReaderScrollRequest request) {
@@ -1465,30 +1501,55 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     // 固定顯示經名，不顯示卷號或行號等數字字母資訊。
-                    Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 680),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                displayText(currentPassage.title, context),
-                                key: const ValueKey('reader-fixed-title'),
-                                textAlign: TextAlign.center,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: 'Noto Sans TC',
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w600,
-                                  color: settings.textColor,
+                    // 點擊在卷首／卷末間來回跳（奇數次→開頭，偶數次→末尾）。
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _onHeaderTap,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 680),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  displayText(currentPassage.title, context),
+                                  key: const ValueKey('reader-fixed-title'),
+                                  textAlign: TextAlign.center,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontFamily: 'Noto Sans TC',
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w600,
+                                    color: settings.textColor,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 2),
-                              _ReaderSourceBadge(online: preferOnline),
-                            ],
+                                const SizedBox(height: 2),
+                                // 來源徽章與卷數膠囊同排（固定區、置中）：
+                                // 關鍵字命中跳入時捲動不會把切卷入口推出畫面。
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    _ReaderSourceBadge(online: preferOnline),
+                                    if (currentPassage
+                                        .availableJuans
+                                        .isNotEmpty) ...[
+                                      const SizedBox(width: 10),
+                                      _JuanSelector(
+                                        currentJuan: int.tryParse(
+                                          currentPassage.juan ?? '',
+                                        ),
+                                        availableJuans:
+                                            currentPassage.availableJuans,
+                                        onChanged: _selectJuan,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -1590,31 +1651,12 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                               child: ListView.builder(
                                 controller: readerScrollController,
                                 padding: const EdgeInsets.fromLTRB(0, 4, 0, 40),
-                                itemCount: blocks.length + 2,
+                                itemCount: blocks.length + 1,
                                 itemBuilder: (context, index) {
                                   final Widget child;
-                                  if (index == 0) {
-                                    // 卷數調整按鈕放在捲動內容頂端，需固定區域下方靠右。
-                                    child =
-                                        currentPassage.availableJuans.isEmpty
-                                        ? const SizedBox.shrink()
-                                        : Align(
-                                            alignment: Alignment.centerRight,
-                                            child: Padding(
-                                              padding: const EdgeInsets.only(
-                                                bottom: 4,
-                                              ),
-                                              child: _JuanSelector(
-                                                currentJuan: int.tryParse(
-                                                  currentPassage.juan ?? '',
-                                                ),
-                                                availableJuans: currentPassage
-                                                    .availableJuans,
-                                                onChanged: _selectJuan,
-                                              ),
-                                            ),
-                                          );
-                                  } else if (index > blocks.length) {
+                                  // 卷數選擇已移到固定區域，列表從正文區塊開始，
+                                  // 最後一項是上一卷／下一卷導航。
+                                  if (index >= blocks.length) {
                                     child = Padding(
                                       padding: const EdgeInsets.only(top: 32),
                                       child: _JuanNavigation(
@@ -1628,7 +1670,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                                       ),
                                     );
                                   } else {
-                                    final blockIndex = index - 1;
+                                    final blockIndex = index;
                                     final block = blocks[blockIndex];
                                     child = _ReaderPassageBlock(
                                       blockKey: _blockKeys[blockIndex],
@@ -1947,6 +1989,9 @@ class _JuanNavigation extends StatelessWidget {
   }
 }
 
+/// 卷數切換：描邊膠囊，收起時顯示「卷 N」，展開選單仍列「第 N 卷」
+/// （widget_test 依賴選單裡的「第 $juan 卷」文字）。放在固定區來源徽章右側，
+/// 命中跳轉捲動時不會被推出畫面。
 class _JuanSelector extends StatelessWidget {
   const _JuanSelector({
     required this.currentJuan,
@@ -1959,25 +2004,65 @@ class _JuanSelector extends StatelessWidget {
   final ValueChanged<int> onChanged;
 
   @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      const Text('卷：'),
-      DropdownButton<int>(
-        value: availableJuans.contains(currentJuan)
-            ? currentJuan
-            : availableJuans.first,
-        underline: const SizedBox.shrink(),
-        items: [
-          for (final juan in availableJuans)
-            DropdownMenuItem(value: juan, child: Text('第 $juan 卷')),
-        ],
-        onChanged: (juan) {
-          if (juan != null) onChanged(juan);
-        },
+  Widget build(BuildContext context) {
+    final settings = scriptureDisplaySettings;
+    final value = availableJuans.contains(currentJuan)
+        ? currentJuan
+        : availableJuans.first;
+    final pillTextStyle = TextStyle(
+      fontFamily: 'Noto Sans TC',
+      fontSize: 10,
+      letterSpacing: 0.4,
+      fontWeight: FontWeight.w500,
+      color: settings.textColor.withValues(alpha: 0.72),
+    );
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border.all(color: settings.textColor.withValues(alpha: 0.3)),
+        borderRadius: BorderRadius.circular(999),
       ),
-    ],
-  );
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: DropdownButton<int>(
+          value: value,
+          isDense: true,
+          style: pillTextStyle,
+          selectedItemBuilder: (context) => [
+            for (final juan in availableJuans)
+              Align(
+                alignment: Alignment.center,
+                child: Text('卷 $juan', style: pillTextStyle),
+              ),
+          ],
+          icon: Icon(
+            Icons.arrow_drop_down_rounded,
+            size: 18,
+            color: settings.textColor.withValues(alpha: 0.6),
+          ),
+          underline: const SizedBox.shrink(),
+          borderRadius: BorderRadius.circular(12),
+          dropdownColor: settings.surfaceColor,
+          items: [
+            for (final juan in availableJuans)
+              DropdownMenuItem(
+                value: juan,
+                child: Text(
+                  '第 $juan 卷',
+                  style: TextStyle(
+                    fontFamily: 'Noto Sans TC',
+                    fontSize: 14,
+                    color: settings.textColor,
+                  ),
+                ),
+              ),
+          ],
+          onChanged: (juan) {
+            if (juan != null) onChanged(juan);
+          },
+        ),
+      ),
+    );
+  }
 }
 
 class _LocalSearchBar extends StatelessWidget {

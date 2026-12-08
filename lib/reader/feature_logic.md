@@ -11,6 +11,21 @@
   换经（`work_picker/showWorkPicker`）、显示设定（`ScriptDisplayButton`）；
 - 正文上方经名下方有一行低对比度来源标记：联网为「線上經文」，离线为「離線經文」
   （`_ReaderSourceBadge`，长按有完整 tooltip），随模式切换即时更新；
+- 卷数选择（`JuanSelector`）在**固定区域**第二行（来源徽章右侧）：描边胶囊样式，
+  收起显示「卷 N」、展开菜单仍列「第 N 卷」（`widget_test` 依赖该文字）。
+  不再位于 `ListView` 第一项：关键字命中跳入时正文会滚到命中处，若 selector 仍在滚动内容顶端就会被推出画面、
+  用户看不到切卷入口。`ListView` 因此从正文区块起（`itemCount = blocks.length + 1`，
+  `blockIndex = index`，末项为 `_JuanNavigation`）；固定区在 `ListView` 之外，
+  不影响 `_scheduleReaderScrollTo` 依区块 key/段落实测算出的命中位移；
+- 点击固定经名标题（`reader-fixed-title`，`GestureDetector`）在卷首／卷末间来回跳：
+  奇数次 `jumpTo(0)`、偶数次 `jumpTo(maxScrollExtent)`。计数 `_headerTapCount` 只是 State
+  字段，**不写 SharedPreferences**，退出页面即释放；`_releaseRenderedJuan`（换卷/换经）
+  会归零，让新载入的卷首次点击回到「跳开头」。`_jumpToReaderEnd` 因 lazy 列表
+  `maxScrollExtent` 会随下方区块陆续排版而增长，post-frame 按新边界补跳（≤6 次）直到贴底；
+  点标题先 `_scrollRequestId++` 作废在途的命中捲动重试，避免与跳首/跳尾互相拉扯。
+  `jumpTo` 属程式化捲动、不触发 `UserScrollNotification`（不会误置 `_userScrollActive`），
+  跳完后由 `_onHeaderTap` 主动 `_scheduleReadingAnchorFlush()`，让「最近阅读」记录新视窗顶端行；
+  整个路径不改动 `resolveSearchTargetOffset` 的命中解析（关键字搜索跳转准确性不受影响）。
 - 卷内搜索：`LocalSearchBar`，命中列表 `SearchResultNavigation` 上下跳，
   命中处高亮并居中滚动（复用 `search/conversion.dart` 查询形式）；
 - 长文渲染：正文按段落拆成 `ReaderPassageBlock`，标题/脚注/偈颂各有分支；
