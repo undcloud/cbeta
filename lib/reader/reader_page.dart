@@ -133,6 +133,17 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
 
   bool didScrollToMatch = false;
 
+  /// 換卷後以當前卷 layout 重建的命中清單；null 表示尚未重建，
+  /// 沿用進入時的 `widget.searchHits`。只放 State，退出頁面即釋放。
+  List<ScripturePassage>? _juanSearchHits;
+
+  /// 換卷後待重建旗標：新卷 layout 落地時在 build 內排一次重建，
+  /// 套用完成才解除（期間底欄隱藏，不會閃現舊卷計數）。
+  /// token 防止快速連切時，舊卷的重建結果延遲落地蓋掉新卷狀態。
+  bool _rebuildHitsForJuan = false;
+  bool _hitsRebuildScheduled = false;
+  int _hitsRebuildToken = 0;
+
   /// 固定標題點擊次數：奇數次跳卷首、偶數次跳卷末。
   /// 只放 State，不寫 SharedPreferences，退出頁面即釋放。
   int _headerTapCount = 0;
@@ -178,6 +189,9 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     setState(() {
       preferOnline = online;
       _releaseRenderedJuan();
+      // 同卷重新取源：若目前停在非進入卷，命中清單要跟著重建，
+      // 否則會退回顯示進入卷的清單。
+      _requestJuanHitRebuild(currentPassage.juan);
       linesFuture = nextFuture;
     });
     _resetReadingAnchor();
@@ -638,6 +652,11 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     localSearchRanges = const [];
     _selectedContentText = '';
     _pendingScrollAnchor = null;
+    // 換卷／換經同時作廢重建中的命中清單；換卷路徑會在之後重新登記。
+    _juanSearchHits = null;
+    _rebuildHitsForJuan = false;
+    _hitsRebuildScheduled = false;
+    _hitsRebuildToken++;
     // 換卷／換經後重新進入卷首視角，標題點擊從「跳開頭」重新起算。
     _headerTapCount = 0;
   }
@@ -1195,8 +1214,63 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
         'pending=${cache.pendingImageCount} imgMB=$mb';
   }
 
+  /// 底欄與上一筆／下一筆使用的命中清單。`widget.searchHits` 是進入時
+  /// 固定傳入的那一卷（首頁只展開一卷的命中），換卷後若繼續用它，
+  /// 計數與跳轉會回到最初進入的卷；改以當前卷 layout 重建的清單為準。
+  List<ScripturePassage> get _activeSearchHits =>
+      _juanSearchHits ?? widget.searchHits;
+
+  /// 用當前卷重建命中清單，座標系取「整卷來源文字」
+  /// （`buildScriptureSearchSource`，與離線掃描／卷內搜尋同一個字串），
+  /// 每筆都帶準確的 `sourceOffset` 與命中文字作 snippet，
+  /// 因此跳轉走的正是離線索引命中那條既有路徑
+  /// （`resolveSearchTargetOffset` 先驗證位移＋snippet 再換算 layout 位移），
+  /// 同一行多筆命中也分得開。跳轉只留在本卷，計數與高亮一致。
+  List<ScripturePassage> _rebuildJuanHits(
+    ScriptureTextLayout layout,
+    List<ScriptureLine> lines,
+    String query,
+  ) {
+    if (query.isEmpty || lines.isEmpty) return const [];
+    final source = buildScriptureSearchSource(lines);
+    final ranges = matchRangesIn(source, query);
+    if (ranges.isEmpty) return const [];
+    final sourceStarts = layout.lineSourceStarts;
+    final settings = scriptureDisplaySettings;
+    final hits = <ScripturePassage>[];
+    var lineIndex = 0;
+    for (final range in ranges) {
+      // ranges 與 sourceStarts 都遞增，游標單向推進，整卷 O(n)。
+      while (lineIndex + 1 < sourceStarts.length &&
+          sourceStarts[lineIndex + 1] <= range.start) {
+        lineIndex++;
+      }
+      final line = lines[lineIndex];
+      final linehead = line.linehead;
+      // 卷題／作譯者等無行號的行：跳過，與索引清單只含正文行一致。
+      if (linehead == null || linehead.isEmpty) continue;
+      hits.add(
+        ScripturePassage(
+          title: currentPassage.title,
+          reference: currentPassage.reference,
+          text: layout.text,
+          linehead: linehead,
+          juan: currentPassage.juan,
+          work: currentPassage.work,
+          availableJuans: currentPassage.availableJuans,
+          lines: lines,
+          showCollation: settings.showCollation,
+          showLineBeginnings: settings.showLineBeginnings,
+          sourceOffset: range.start,
+          snippet: source.substring(range.start, range.end),
+        ),
+      );
+    }
+    return hits;
+  }
+
   Future<void> _goToHit(int index) async {
-    if (index < 0 || index >= widget.searchHits.length) return;
+    if (index < 0 || index >= _activeSearchHits.length) return;
     // 連續翻命中可能一分鐘上百次，逐次寫 op 行會把 memory.log 灌滿；
     // 改成停頓後取樣一次，仍看得到跳轉後的落定水位。
     AppLog.tickLater(
@@ -1206,7 +1280,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
         _imageCacheNote(),
       ].where((part) => part.isNotEmpty).join(' '),
     );
-    final passage = widget.searchHits[index];
+    final passage = _activeSearchHits[index];
     final online = !offlineMode;
     final nextFuture = _cachedJuan(passage, preferOnline: online);
     setState(() {
@@ -1262,6 +1336,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
       _currentSnippet = '';
       didScrollToMatch = false;
       if (!identical(nextFuture, linesFuture)) _releaseRenderedJuan();
+      _requestJuanHitRebuild('$targetJuan');
       linesFuture = nextFuture;
     });
     _resetReadingAnchor();
@@ -1285,11 +1360,27 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
       _currentSnippet = '';
       didScrollToMatch = false;
       if (!identical(nextFuture, linesFuture)) _releaseRenderedJuan();
+      _requestJuanHitRebuild('$juan');
       linesFuture = nextFuture;
     });
     _resetReadingAnchor();
     _refreshBookmarkState();
     _persistReadingHistory();
+  }
+
+  /// 換卷後要求以新卷 layout 重建命中清單；非搜尋進入（書籤／最近閱讀）
+  /// 沒有底欄，不需要重建。回到進入時的那一卷則直接沿用傳入清單：
+  /// 索引清單可能含跨標點命中（`matchRangesIn` 是連續比對，撿不到），
+  /// 原卷行為必須零變動。重建落地前底欄先隱藏，避免顯示舊卷計數。
+  void _requestJuanHitRebuild(String? targetJuan) {
+    _hitsRebuildToken++;
+    _juanSearchHits = null;
+    _hitsRebuildScheduled = false;
+    currentHitIndex = 0;
+    _rebuildHitsForJuan =
+        widget.searchHits.isNotEmpty &&
+        widget.query.isNotEmpty &&
+        targetJuan != widget.passage.juan;
   }
 
   @override
@@ -1316,6 +1407,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     setState(() {
       preferOnline = online;
       _releaseRenderedJuan();
+      _requestJuanHitRebuild(currentPassage.juan);
       linesFuture = nextFuture;
     });
   }
@@ -1413,18 +1505,20 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
           ],
         ),
         bottomNavigationBar:
-            widget.searchHits.isNotEmpty && showSearchNavigation
+            _activeSearchHits.isNotEmpty &&
+                showSearchNavigation &&
+                !_rebuildHitsForJuan
             ? SafeArea(
                 top: false,
                 child: _SearchResultNavigation(
                   current: currentHitIndex,
-                  total: widget.searchHits.length,
+                  total: _activeSearchHits.length,
                   onBack: () => Navigator.of(context).pop(),
                   onClose: () => setState(() => showSearchNavigation = false),
                   onPrevious: currentHitIndex > 0
                       ? () => _goToHit(currentHitIndex - 1)
                       : null,
-                  onNext: currentHitIndex < widget.searchHits.length - 1
+                  onNext: currentHitIndex < _activeSearchHits.length - 1
                       ? () => _goToHit(currentHitIndex + 1)
                       : null,
                 ),
@@ -1457,10 +1551,32 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                 final text = layout.text;
                 _currentLayout = layout;
                 _currentBodyLines = scriptureLines;
+                if (_rebuildHitsForJuan && !_hitsRebuildScheduled) {
+                  // 新卷 layout 就緒：重建本卷命中清單（post-frame 套用，
+                  // 不在 build 中 setState）。命中為空時底欄自然隱藏。
+                  _hitsRebuildScheduled = true;
+                  final rebuilt = _rebuildJuanHits(
+                    layout,
+                    scriptureLines,
+                    widget.query,
+                  );
+                  final token = _hitsRebuildToken;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted) return;
+                    // 等幀期間又換了卷：作廢，交給新卷自己的重建輪。
+                    if (token != _hitsRebuildToken) return;
+                    setState(() {
+                      _juanSearchHits = rebuilt;
+                      _rebuildHitsForJuan = false;
+                      _hitsRebuildScheduled = false;
+                      currentHitIndex = 0;
+                    });
+                  });
+                }
                 // 行號可能屬於其他卷或該卷已改版；找不到時退回卷首，
                 // 不要讓整卷內容因錨點失效而無法閱讀。
                 final hitOccurrence = hitOccurrenceAtIndex(
-                  widget.searchHits,
+                  _activeSearchHits,
                   currentHitIndex,
                 );
                 // 最近閱讀／書籤：先驗證存檔位移與 snippet，對不上才退回行號。

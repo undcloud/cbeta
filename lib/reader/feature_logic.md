@@ -26,6 +26,23 @@
   `jumpTo` 属程式化捲动、不触发 `UserScrollNotification`（不会误置 `_userScrollActive`），
   跳完后由 `_onHeaderTap` 主动 `_scheduleReadingAnchorFlush()`，让「最近阅读」记录新视窗顶端行；
   整个路径不改动 `resolveSearchTargetOffset` 的命中解析（关键字搜索跳转准确性不受影响）。
+- **换卷后的命中清单跟随当前卷**（`_activeSearchHits`）：`widget.searchHits` 是进入时
+  固定传入的那一卷（首页只展开一卷的命中），换卷后若继续用它，底栏「k / N 筆」仍是
+  进入卷的计数，点上一笔／下一笔会跳回最初进入的卷。修法：
+  - `_changeJuan` / `_selectJuan` / `_reloadForSourceMode` / `_retryLoad` 调
+    `_requestJuanHitRebuild(targetJuan)`：清 `_juanSearchHits`、登记 `_rebuildHitsForJuan`，
+    底栏在重建落地前先隐藏（`_SearchResultNavigation` 条件加 `!_rebuildHitsForJuan`）；
+  - 新卷 layout 在 build 内就绪时调 `_rebuildJuanHits`，**post-frame** `setState` 套用
+    （不在 build 中 setState）；`_hitsRebuildToken` 防止快速连切时旧卷结果延迟落地盖掉新卷；
+  - 重建走**来源文字**座标系（`buildScriptureSearchSource`，与离线扫描／卷内搜索同一个字串），
+    每笔带准确 `sourceOffset` + 命中文字 snippet → 跳转复用 `resolveSearchTargetOffset`
+    里「离线索引命中」那条既有路径（先验证位移＋snippet 再换算 layout 位移），
+    同一行多笔命中也分得开；比对用同一个 `matchRangesIn`，故计数与高亮必然一致；
+  - **回到进入卷时直接沿用 `widget.searchHits`**（`targetJuan == widget.passage.juan` 不重建）：
+    索引清单可能含跨标点命中（`matchRangesIn` 是连续比对，检不到），原卷行为必须零变动；
+  - `_juanSearchHits` 只是 State 字段，换卷即释放，不写 SharedPreferences；
+    `_releaseRenderedJuan` 会一并清空并 `_hitsRebuildToken++`。
+  - 底栏／上一笔／下一笔／`hitOccurrenceAtIndex` 全部改用 `_activeSearchHits`。
 - 卷内搜索：`LocalSearchBar`，命中列表 `SearchResultNavigation` 上下跳，
   命中处高亮并居中滚动（复用 `search/conversion.dart` 查询形式）；
 - 长文渲染：正文按段落拆成 `ReaderPassageBlock`，标题/脚注/偈颂各有分支；
