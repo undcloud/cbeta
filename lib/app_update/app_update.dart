@@ -213,6 +213,19 @@ Future<void> openInstallPermissionSettings() async {
   }
 }
 
+/// 自身安裝包（base.apk）的絕對路徑；非 Android 或通道缺失時回 null。
+/// 設定頁「分享安裝包」用它取檔，複製成帶版本號的檔名後分享。
+Future<String?> installedApkPath() async {
+  if (kIsWeb) return null;
+  try {
+    return await appUpdaterChannel.invokeMethod<String>('installedApkPath');
+  } on PlatformException {
+    return null;
+  } on MissingPluginException {
+    return null;
+  }
+}
+
 /// 下載更新 APK 到暫存目錄，並回報下載進度（0.0–1.0）。
 Future<String> downloadUpdateApk(
   AppUpdateInfo info,

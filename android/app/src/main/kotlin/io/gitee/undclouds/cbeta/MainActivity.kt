@@ -128,6 +128,12 @@ class MainActivity : FlutterActivity() {
                 "supportedAbis" -> {
                     result.success(Build.SUPPORTED_ABIS.toList())
                 }
+                "installedApkPath" -> {
+                    // 自身安裝包路徑（/data/app/…/base.apk，world-readable）；
+                    // 設定頁「分享安裝包」用它複製成帶版本號的檔名再分享。
+                    // 本 App 經 Gitee APK 直裝（非 Play AAB），base.apk 即完整套件。
+                    result.success(applicationInfo.sourceDir)
+                }
                 "openInstallPermissionSettings" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         val intent = Intent(

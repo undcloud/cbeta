@@ -43,6 +43,26 @@
     XFile 附件 + `fileNameOverrides: ['download_qr.png']`（Android 端不读
     XFile.name；MIME 显式 image/png），图片先用 `rootBundle`
     解到 `getTemporaryDirectory()`。
+  - 「分享安裝包」（`_ShareApkButton`，StatefulWidget）：把**自身已安裝的 APK**
+    直接分享出去（零下載、零網路，版本＝當前執行版本）。
+    - 路徑取自原生通道 `app_update.dart` 的 `installedApkPath()`（→ MainActivity
+      新增 `installedApkPath` 方法，回 `applicationInfo.sourceDir`，即
+      `/data/app/…/base.apk`，world-readable）。`package_info_plus` 不公開此路徑，
+      只能走自有通道；非 Android／通道缺失回 null → 按鈕 disable「安裝包暫不可用」。
+    - **必須先複製帶名副本** `_stageApkCopy()`：share_plus Android 端沿用**來源檔名**
+      （`fileNameOverrides` 僅 web 生效），直接分享 sourceDir 對方只看到 `base.apk`。
+      複製到 `getTemporaryDirectory()`/`大象佛典-v<version>.apk`
+      （檔名由 `appShareBrandName` 常量決定；`source.copy` 非同步、
+      不卡 UI），分享後 `finally` 刪除這份副本（share_plus 自己會再複製進它的 cache）。
+      **峰值暫存＝2×APK（約 110 MB）**：帶名副本在 cache 根、share_plus 副本在
+      `cache/share_plus/`（後者會在下一次分享時 `clearShareCacheFolder()` 清掉，
+      系統也可能隨時回收 cache）。
+    - initState 探測路徑與大小，按鈕標籤顯示「分享安裝包（約 N MB）」；點擊期間
+      loading + 防重複按（複製 50+ MB 需一時）。
+    - 分身（`_runningInClonedSpace()`）同樣先提示——副本仍在 `/data/user/<N>/`，
+      跨 user 的微信/QQ 讀不到。
+    - **微信攔截 .apk 附件**（非 App 問題），彈窗正文底部寫明低對比提示：
+      對方用微信改用二維碼/連結，QQ/TG/郵件/網盤可直接收檔。
   打开弹窗时已顺手复制过一次文案，失败提示统一写「文案已複製，可手動粘貼」。
 - **应用分身（Android user≠0）里图片必然分享失败**：`_runningInClonedSpace()`
   用 `getExternalStorageDirectory()` 路径里的 emulated/<user> 判断——分身私有
@@ -50,6 +70,13 @@
   隔离，grantUriPermission 跨不了用户），而 share_plus 仍回 `success`（只代表
   面板被拉起，不代表送达）。命中时先弹提示条说明限制，仍照常拉起面板（文字链接
   接收端可用，分身内自装的微信/QQ 能收到图）。
+- 原生通道：`installedApkPath` 加在 `MainActivity.kt` 的 `xuefo/app_updater`
+  通道（與 `supportedAbis` 同側）；封裝在 `app_update.dart`，PlatformException /
+  MissingPluginException 一律回 null，不拋。
+- **來源 `base.apk` 只讀、絕不刪除**：`/data/app/…` 屬系統所有（app 對該目錄無
+  寫入權限，物理上也刪不掉），程式只做 `source.copy(target)`；`finally` 刪的是
+  我方那一份帶名副本（`staged`），不是來源。來源的生命週期由系統管：
+  解除安裝或升級換檔時才由 PackageManager 移除。
 
 ## 注意
 

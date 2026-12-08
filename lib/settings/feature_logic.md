@@ -23,7 +23,8 @@
 - `AppVersionLabel`：弹层底部当前版本（`package_info_plus`）。
 - 「分享 App」列（在「離線資料管理」与「關於我們」之间）：点击调
   `about/app_share.dart` 的 `shareAppFromSettings(context)`，复制推荐文案并弹出
-  下载二维码弹窗（静态图 `assets/download_qr.png`，可再一键分享到微信等）。
+  下载二维码弹窗（静态图 `assets/download_qr.png`，可再一键分享到微信等；
+  另有「分享安裝包」按钮直接把自身 APK 分享给 QQ/TG 等，微信会拦 .apk）。
 
 ## 注意
 

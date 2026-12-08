@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import '../app_update/app_update.dart';
@@ -16,6 +17,9 @@ import '../widgets/display_text.dart';
 /// `tool/image_tools/generate_download_qr.py`，中心大象圖標與 H 級纠错的
 /// 安全幾何在那個腳本裡校準）。v7a 舊機連結放在文案與提示文字裡，
 /// 一張碼只放一個 URL，模組才夠大。
+
+/// 對外品牌名（分享安裝包的檔名、文案都用它）；launcher label 仍是 `Fodian`。
+const appShareBrandName = '大象佛典';
 
 /// 分享文案源字串（繁體）；顯示與複製時才經 `displayText` 轉換，
 /// 避免「繁→簡→繁」對多義字（乾/幹→干 之类）產生二次轉換漂移。
@@ -152,6 +156,26 @@ Future<void> showAppShareDialog(BuildContext context) {
                   style: Theme.of(dialogContext).textTheme.bodySmall,
                 ),
               ),
+              // 微信不收 .apk 附件，先講清楚免得被當成 App 壞了。
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    displayText(
+                      '提示：微信會攔截 .apk 附件，對方用微信時請改用'
+                      '二維碼或下載連結；QQ、Telegram、郵件、網盤可直接收檔。',
+                      dialogContext,
+                    ),
+                    style: Theme.of(dialogContext).textTheme.bodySmall
+                        ?.copyWith(
+                          color: Theme.of(
+                            dialogContext,
+                          ).colorScheme.onSurface.withValues(alpha: 0.65),
+                        ),
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -169,12 +193,160 @@ Future<void> showAppShareDialog(BuildContext context) {
           icon: const Icon(Icons.qr_code_2_rounded, size: 18),
           label: Text(displayText('分享二維碼', dialogContext)),
         ),
+        const _ShareApkButton(),
         TextButton(
           onPressed: () => Navigator.of(dialogContext).pop(),
           child: Text(displayText('關閉', dialogContext)),
         ),
       ],
     ),
+  );
+}
+
+/// 「分享安裝包」：把自身已安裝的 APK 直接分享出去（零下載、零網路）。
+/// 用 StatefulWidget 是因為要先探測 APK 路徑與大小才能決定可用性，
+/// 點擊期間還要顯示 loading（複製 50+ MB 需要一時）並防重複點擊。
+class _ShareApkButton extends StatefulWidget {
+  const _ShareApkButton();
+
+  @override
+  State<_ShareApkButton> createState() => _ShareApkButtonState();
+}
+
+class _ShareApkButtonState extends State<_ShareApkButton> {
+  /// null = 尚未查完；false = 本平台拿不到安裝包。
+  bool? _apkAvailable;
+  int _apkBytes = 0;
+  bool _sharingApk = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_probeApk());
+  }
+
+  Future<void> _probeApk() async {
+    final path = await installedApkPath();
+    if (!mounted) return;
+    if (path == null || path.isEmpty) {
+      setState(() => _apkAvailable = false);
+      return;
+    }
+    final file = File(path);
+    if (!file.existsSync()) {
+      setState(() => _apkAvailable = false);
+      return;
+    }
+    setState(() {
+      _apkAvailable = true;
+      _apkBytes = file.lengthSync();
+    });
+  }
+
+  String get _apkLabel {
+    if (_apkAvailable == null) return displayText('分享安裝包', context);
+    if (_apkAvailable == false) return displayText('安裝包暫不可用', context);
+    final mb = (_apkBytes / (1024 * 1024)).ceil();
+    return displayText('分享安裝包（約 $mb MB）', context);
+  }
+
+  Future<void> _shareApk() async {
+    if (_sharingApk) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final box = context.findRenderObject() as RenderBox?;
+    final origin = box == null
+        ? null
+        : box.localToGlobal(Offset.zero) & box.size;
+    setState(() => _sharingApk = true);
+    File? staged;
+    try {
+      final path = await _stageApkCopy();
+      if (path == null) {
+        if (mounted) setState(() => _apkAvailable = false);
+        messenger.showSnackBar(
+          const SnackBar(content: Text('找不到自身安裝包，請改用二維碼或下載連結。')),
+        );
+        return;
+      }
+      staged = File(path);
+      if (await _runningInClonedSpace()) {
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text(
+              '應用分身內無法把檔案分享給主空間的微信/QQ（系統限制），'
+              '可改用「分享文字及連結」',
+            ),
+            duration: Duration(seconds: 5),
+          ),
+        );
+      }
+      final result = await SharePlus.instance.share(
+        ShareParams(
+          files: [
+            XFile(path, mimeType: 'application/vnd.android.package-archive'),
+          ],
+          // fileNameOverrides 只在 web 生效；Android 沿用來源檔名，
+          // 而來源已是 _stageApkCopy() 產生的 大象佛典-v<version>.apk。
+          fileNameOverrides: [path.split(Platform.pathSeparator).last],
+          sharePositionOrigin: origin,
+        ),
+      );
+      if (result.status == ShareResultStatus.unavailable) {
+        messenger.showSnackBar(const SnackBar(content: Text('此平台不支援分享安裝包')));
+      }
+      debugPrint('SHARE_APK status=${result.status}');
+      AppLog.info('[share] apk result=${result.status}');
+    } catch (error) {
+      debugPrint('SHARE_APK_ERROR $error');
+      AppLog.error('[share] apk failed', error);
+      messenger.showSnackBar(SnackBar(content: Text('分享安裝包失敗：$error')));
+    } finally {
+      // 分享面板已拿到自己的副本（share_plus 會再複製進它的 cache），
+      // 這份帶名副本就可以刪，不留在暫存目錄佔空間。
+      try {
+        await staged?.delete();
+      } catch (_) {
+        // 刪除失敗不影響分享結果。
+      }
+      if (mounted) setState(() => _sharingApk = false);
+    }
+  }
+
+  /// 把自身 base.apk 複製成帶版本號的檔名。share_plus Android 端會沿用
+  /// **來源檔名**（`fileNameOverrides` 只在 web 生效），直接分享 sourceDir
+  /// 對方只會看到 `base.apk`，所以先自己複製一份帶名字的。
+  Future<String?> _stageApkCopy() async {
+    final sourcePath = await installedApkPath();
+    if (sourcePath == null || sourcePath.isEmpty) return null;
+    final source = File(sourcePath);
+    if (!source.existsSync()) return null;
+    final version = (await PackageInfo.fromPlatform()).version;
+    final dir = await getTemporaryDirectory();
+    // 接收端看到的檔名＝品牌＋版本（Android 沿用來源檔名，故檔名在此決定）。
+    final name = '$appShareBrandName-v$version.apk';
+    final target = File('${dir.path}${Platform.pathSeparator}$name');
+    // 異步複製跑在 Dart IO 執行緒，不卡 UI；55 MB 約幾百毫秒到兩秒。
+    await source.copy(target.path);
+    AppLog.info(
+      '[share] apk staged=${target.path} '
+      'bytes=${target.lengthSync()}',
+    );
+    return target.path;
+  }
+
+  @override
+  Widget build(BuildContext context) => TextButton.icon(
+    onPressed: _apkAvailable == false || _sharingApk
+        ? null
+        : () => unawaited(_shareApk()),
+    icon: _sharingApk
+        ? const SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : const Icon(Icons.android_rounded, size: 18),
+    label: Text(_apkLabel),
   );
 }
 
