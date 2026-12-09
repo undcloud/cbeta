@@ -157,9 +157,6 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   bool _hitsRebuildScheduled = false;
   int _hitsRebuildToken = 0;
 
-  /// 固定標題點擊次數：奇數次跳卷首、偶數次跳卷末。
-  /// 只放 State，不寫 SharedPreferences，退出頁面即釋放。
-  int _headerTapCount = 0;
   bool showSearchNavigation = true;
   bool showLocalSearch = false;
   String localSearchQuery = '';
@@ -670,8 +667,6 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     _rebuildHitsForJuan = false;
     _hitsRebuildScheduled = false;
     _hitsRebuildToken++;
-    // 換卷／換經後重新進入卷首視角，標題點擊從「跳開頭」重新起算。
-    _headerTapCount = 0;
     // 版權資訊預設收起，換卷不沿用上一卷的展開狀態。
     _copyrightExpanded = false;
   }
@@ -889,36 +884,6 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
         onDone: () => didScrollToMatch = true,
       ),
     );
-  }
-
-  /// 點固定標題（經名）：奇數次捲到卷首、偶數次捲到卷末。
-  /// jumpTo 屬程式化捲動，不會觸發 UserScrollNotification，
-  /// 不影響關鍵字搜尋的命中位移解析（resolveSearchTargetOffset 路徑不動）。
-  void _onHeaderTap() {
-    if (!readerScrollController.hasClients) return;
-    // 作廢在途的命中捲動重試，避免與跳首／跳尾互相拉扯。
-    _scrollRequestId++;
-    _headerTapCount++;
-    if (_headerTapCount.isOdd) {
-      readerScrollController.jumpTo(0);
-    } else {
-      _jumpToReaderEnd(6);
-    }
-    _scheduleReadingAnchorFlush();
-  }
-
-  /// Lazy 列表的 maxScrollExtent 會隨下方區塊陸續排版而增長，
-  /// 一次 jumpTo 可能停在估算底部之前；post-frame 按新邊界補跳直到貼底。
-  void _jumpToReaderEnd(int retries) {
-    if (!mounted || !readerScrollController.hasClients) return;
-    final position = readerScrollController.position;
-    if (position.pixels >= position.maxScrollExtent - 1) return;
-    position.jumpTo(position.maxScrollExtent);
-    if (retries <= 0) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !readerScrollController.hasClients) return;
-      _jumpToReaderEnd(retries - 1);
-    });
   }
 
   void _scheduleReaderScroll(_ReaderScrollRequest request) {
@@ -1647,55 +1612,51 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     // 固定顯示經名，不顯示卷號或行號等數字字母資訊。
-                    // 點擊在卷首／卷末間來回跳（奇數次→開頭，偶數次→末尾）。
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _onHeaderTap,
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 680),
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  displayText(currentPassage.title, context),
-                                  key: const ValueKey('reader-fixed-title'),
-                                  textAlign: TextAlign.center,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontFamily: 'Noto Sans TC',
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w600,
-                                    color: settings.textColor,
-                                  ),
+                    // （原「點擊標題跳卷首／卷末」已移除，原因見 feature_logic.md。）
+                    Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 680),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                displayText(currentPassage.title, context),
+                                key: const ValueKey('reader-fixed-title'),
+                                textAlign: TextAlign.center,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: 'Noto Sans TC',
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w600,
+                                  color: settings.textColor,
                                 ),
-                                const SizedBox(height: 2),
-                                // 來源徽章與卷數膠囊同排（固定區、置中）：
-                                // 關鍵字命中跳入時捲動不會把切卷入口推出畫面。
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    _ReaderSourceBadge(online: preferOnline),
-                                    if (currentPassage
-                                        .availableJuans
-                                        .isNotEmpty) ...[
-                                      const SizedBox(width: 10),
-                                      _JuanSelector(
-                                        currentJuan: int.tryParse(
-                                          currentPassage.juan ?? '',
-                                        ),
-                                        availableJuans:
-                                            currentPassage.availableJuans,
-                                        onChanged: _selectJuan,
+                              ),
+                              const SizedBox(height: 2),
+                              // 來源徽章與卷數膠囊同排（固定區、置中）：
+                              // 關鍵字命中跳入時捲動不會把切卷入口推出畫面。
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _ReaderSourceBadge(online: preferOnline),
+                                  if (currentPassage
+                                      .availableJuans
+                                      .isNotEmpty) ...[
+                                    const SizedBox(width: 10),
+                                    _JuanSelector(
+                                      currentJuan: int.tryParse(
+                                        currentPassage.juan ?? '',
                                       ),
-                                    ],
+                                      availableJuans:
+                                          currentPassage.availableJuans,
+                                      onChanged: _selectJuan,
+                                    ),
                                   ],
-                                ),
-                              ],
-                            ),
+                                ],
+                              ),
+                            ],
                           ),
                         ),
                       ),

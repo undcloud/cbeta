@@ -31,15 +31,26 @@
   列表末项的折叠展开只改自身高度，不影响前面区块的 layoutOffset；
   链接（版权宣告）由 `_CopyrightFooterState` 持有 `TapGestureRecognizer` 并在
   dispose/收起时释放，避免 ListView 回收重建泄漏。
-- 点击固定经名标题（`reader-fixed-title`，`GestureDetector`）在卷首／卷末间来回跳：
-  奇数次 `jumpTo(0)`、偶数次 `jumpTo(maxScrollExtent)`。计数 `_headerTapCount` 只是 State
-  字段，**不写 SharedPreferences**，退出页面即释放；`_releaseRenderedJuan`（换卷/换经）
-  会归零，让新载入的卷首次点击回到「跳开头」。`_jumpToReaderEnd` 因 lazy 列表
-  `maxScrollExtent` 会随下方区块陆续排版而增长，post-frame 按新边界补跳（≤6 次）直到贴底；
-  点标题先 `_scrollRequestId++` 作废在途的命中捲动重试，避免与跳首/跳尾互相拉扯。
-  `jumpTo` 属程式化捲动、不触发 `UserScrollNotification`（不会误置 `_userScrollActive`），
-  跳完后由 `_onHeaderTap` 主动 `_scheduleReadingAnchorFlush()`，让「最近阅读」记录新视窗顶端行；
-  整个路径不改动 `resolveSearchTargetOffset` 的命中解析（关键字搜索跳转准确性不受影响）。
+- ~~点击固定经名标题在卷首／卷末间来回跳~~（**2026-12-09 已整体移除**，见下）。
+  `reader-fixed-title` 仍在（测试与视觉锚点用），但标题区不再包 `GestureDetector`，
+  点击标题无任何动作。
+  - **移除原因（低端机跳转太慢，方案不彻底）**：阅读列表是**自订高度**的
+    `ListView.builder`，`RenderSliverList.performLayout` 必须从当前第一个区块一路建到
+    目标边界才能算出真实高度，所以 `jumpTo(0)`／`jumpTo(maxScrollExtent)` 会把**整卷**
+    CJK 段落（含 `SelectionArea` 选取几何）塞进**同一帧**排版。TRT-AL00 实测
+    `perf.log frames=1 buildMax≈8.6s`、raster 极小（跳首/跳尾两个方向都会，日志里每隔
+    一次点击爆一次巨帧），表现为「点标题后卡死数秒」。
+  - **曾尝试的分帧缓解（`_chunkReaderJump`，已删）**：每帧只推进约一个区块的估算高度
+    （纯算术估、不排版），让每帧最多新增排版一两个区块。UI 不再冻结、可再点标题中止，
+    但总排版量仍是 O(整卷)——「到达卷末」的绝对时间没有缩短，用户判定不达标。
+  - **探针结论（供日后重做参考）**：逐块 span 构建仅 ~0.3ms/块（Dart 侧便宜），巨帧来自
+    native 段落排版被挤进单帧；正常连续滚动 `frames=86 jank=1%` 说明单块布局本身便宜。
+    彻底方案＝**高度表 + `itemExtentBuilder`**：每块高度先纯算术估（`_estimateBlockExtent`
+    留下的高度估算逻辑可复用），前缀和即总高，`jumpTo` 变纯算术定位、只建可见块；
+    块建出后量真实高度回填 + `jumpBy` 校正。注意 tight constraints 会裁切超高内容，
+    且 SelectionArea 一次性挂载大量块可能接近平方级成本（未验证，重做前先测）。
+  - 关键字命中跳转不受影响：走 `_scheduleReaderScroll` 的「估算→挂载→实测
+    `getOffsetForCaret` 校正」路径，本次删除不动它。
 - **换卷后的命中清单跟随当前卷**（`_activeSearchHits`）：`widget.searchHits` 是进入时
   固定传入的那一卷（首页只展开一卷的命中），换卷后若继续用它，底栏「k / N 筆」仍是
   进入卷的计数，点上一笔／下一笔会跳回最初进入的卷。修法：
