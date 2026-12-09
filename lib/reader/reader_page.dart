@@ -6,8 +6,10 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph, ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../scripture/cache.dart';
 import '../common/app_log.dart';
+import '../scripture/copyright.dart';
 import '../scripture/models.dart';
 import '../scripture/parse_runner.dart';
 import '../scripture/reader_blocks.dart';
@@ -76,6 +78,14 @@ class ScriptureOnlineLoadFailure implements Exception {
   String toString() => '無法從 CBETA 載入$volumeLabel：$cause';
 }
 
+/// 一卷的載入結果：解析後的經文行，加上從 HTML 末端抽出的版權區塊。
+///
+/// [copyright] 走獨立欄位、不進 [lines]，因此不影響 layout 位移與跳轉準確性。
+typedef JuanContent = ({
+  List<ScriptureLine> lines,
+  ScriptureCopyright? copyright,
+});
+
 class ScriptureReaderPage extends StatefulWidget {
   const ScriptureReaderPage({
     required this.passage,
@@ -107,10 +117,13 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   /// 目前畫面要顯示的卷；換卷時只保留當前這一卷，避免快速翻卷把整卷解析
   /// 結果留在記憶體。回看上一卷會重新讀檔解析。
   static const int _juanCacheLimit = 1;
-  final Map<String, Future<List<ScriptureLine>>> juanCache = {};
+  final Map<String, Future<JuanContent>> juanCache = {};
   String? _activeJuanKey;
   bool preferOnline = false;
   bool _lastOfflineMode = false;
+
+  /// 卷末版權資訊是否展開；只放 State，換卷／退出頁面即重置。
+  bool _copyrightExpanded = false;
 
   /// 最近閱讀／書籤／AI 段落等「非搜尋命中」入口，定位時把目標行貼齊視窗頂端。
   bool _archiveAnchorMode = true;
@@ -155,7 +168,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
   bool isBookmarked = false;
   late ScripturePassage currentPassage;
   late int currentHitIndex;
-  late Future<List<ScriptureLine>> linesFuture;
+  late Future<JuanContent> linesFuture;
 
   @override
   void initState() {
@@ -659,6 +672,8 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     _hitsRebuildToken++;
     // 換卷／換經後重新進入卷首視角，標題點擊從「跳開頭」重新起算。
     _headerTapCount = 0;
+    // 版權資訊預設收起，換卷不沿用上一卷的展開狀態。
+    _copyrightExpanded = false;
   }
 
   /// 區塊 `Text` 元素的渲染節點是外層 `RenderMouseRegion`，
@@ -1053,7 +1068,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     return visualLines * lineHeight + 4;
   }
 
-  Future<List<ScriptureLine>> _cachedJuan(
+  Future<JuanContent> _cachedJuan(
     ScripturePassage passage, {
     required bool preferOnline,
   }) {
@@ -1092,27 +1107,32 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     return future;
   }
 
-  Future<List<ScriptureLine>> _loadCachedJuan({
+  Future<JuanContent> _loadCachedJuan({
     required String work,
     required String juan,
     required bool preferOnline,
     required String key,
   }) {
-    late final Future<List<ScriptureLine>> future;
+    late final Future<JuanContent> future;
     future = () async {
       try {
         final cached = await scriptureVolumeStore.read(work, juan);
         final List<ScriptureLine> lines;
+        // 版權區塊在 HTML 末端、與 #body 平級，解析器不會產出對應行；
+        // 在主 isolate 做一次字串級抽取（實測約 0.03 ms），不進 parse isolate。
+        ScriptureCopyright? copyright;
         if (!preferOnline) {
           if (cached == null) {
             throw OfflineVolumeUnavailable(work: work, juan: juan);
           }
+          copyright = extractScriptureCopyright(cached.html);
           lines = await parseScriptureHtmlAsync(cached.html);
         } else {
           try {
             final latest = await fetchScriptureVolume(work, juan);
             // 本地沒有這卷時才留下線上備份；已下載的經卷不被線上內容覆蓋。
             if (cached == null) await scriptureVolumeStore.write(latest);
+            copyright = extractScriptureCopyright(latest.html);
             lines = await parseScriptureHtmlAsync(latest.html);
           } catch (error) {
             // 聯網模式不靜默回退本地；由使用者決定是否切換離線模式。
@@ -1141,7 +1161,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
           note: kDebugMode ? '$work:$juan imgs=$imageCount' : '$work:$juan',
           delayMs: 1200,
         );
-        return lines;
+        return (lines: lines, copyright: copyright);
       } catch (_) {
         // Future 失敗後留在快取裡會讓「重試」永遠拿到同一個錯誤。
         _removeJuanCacheEntry(key, future);
@@ -1151,11 +1171,11 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     return future;
   }
 
-  void _removeJuanCacheEntry(String key, Future<List<ScriptureLine>> future) {
+  void _removeJuanCacheEntry(String key, Future<JuanContent> future) {
     if (identical(juanCache[key], future)) juanCache.remove(key);
   }
 
-  Future<List<ScriptureLine>> _loadJuan(
+  Future<JuanContent> _loadJuan(
     ScripturePassage passage, {
     required bool preferOnline,
   }) => AppLog.traced(
@@ -1163,7 +1183,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     () => _loadJuanImpl(passage, preferOnline: preferOnline),
   );
 
-  Future<List<ScriptureLine>> _loadJuanImpl(
+  Future<JuanContent> _loadJuanImpl(
     ScripturePassage passage, {
     required bool preferOnline,
   }) async {
@@ -1185,13 +1205,21 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
     }
     final cached = await scriptureVolumeStore.read(work, juan);
     if (!preferOnline) {
-      if (cached != null) return parseScriptureHtmlAsync(cached.html);
+      if (cached != null) {
+        return (
+          lines: await parseScriptureHtmlAsync(cached.html),
+          copyright: extractScriptureCopyright(cached.html),
+        );
+      }
       throw OfflineVolumeUnavailable(work: work, juan: juan);
     }
     try {
       final latest = await fetchScriptureVolume(work, juan);
       if (cached == null) await scriptureVolumeStore.write(latest);
-      return parseScriptureHtmlAsync(latest.html);
+      return (
+        lines: await parseScriptureHtmlAsync(latest.html),
+        copyright: extractScriptureCopyright(latest.html),
+      );
     } catch (error) {
       throw ScriptureOnlineLoadFailure(
         work: work,
@@ -1526,7 +1554,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
             : null,
         body: Stack(
           children: [
-            FutureBuilder<List<ScriptureLine>>(
+            FutureBuilder<JuanContent>(
               // 換卷時重建 state，舊 snapshot 不會繼續持有上一卷的經文。
               key: ObjectKey(linesFuture),
               future: linesFuture,
@@ -1538,7 +1566,9 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                   return _buildLoadError(snapshot.error);
                 }
                 // 卷題與作譯者都留在正文原位：卷題置中變色、作譯者靠右字小。
-                final scriptureLines = snapshot.data ?? const <ScriptureLine>[];
+                final scriptureLines =
+                    snapshot.data?.lines ?? const <ScriptureLine>[];
+                final copyright = snapshot.data?.copyright;
                 if (scriptureLines.isEmpty) {
                   return const NoResults(message: '找不到此行的經文內容');
                 }
@@ -1767,12 +1797,26 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                               child: ListView.builder(
                                 controller: readerScrollController,
                                 padding: const EdgeInsets.fromLTRB(0, 4, 0, 40),
-                                itemCount: blocks.length + 1,
+                                itemCount:
+                                    blocks.length + (copyright == null ? 1 : 2),
                                 itemBuilder: (context, index) {
                                   final Widget child;
-                                  // 卷數選擇已移到固定區域，列表從正文區塊開始，
-                                  // 最後一項是上一卷／下一卷導航。
-                                  if (index >= blocks.length) {
+                                  // 卷數選擇已移到固定區域，列表從正文區塊開始；
+                                  // 正文之後依序是版權資訊（有才排）與上一卷／下一卷導航。
+                                  if (copyright != null &&
+                                      index == blocks.length) {
+                                    child = Padding(
+                                      padding: const EdgeInsets.only(top: 32),
+                                      child: _CopyrightFooter(
+                                        copyright: copyright,
+                                        expanded: _copyrightExpanded,
+                                        onToggle: () => setState(
+                                          () => _copyrightExpanded =
+                                              !_copyrightExpanded,
+                                        ),
+                                      ),
+                                    );
+                                  } else if (index >= blocks.length) {
                                     child = Padding(
                                       padding: const EdgeInsets.only(top: 32),
                                       child: _JuanNavigation(
@@ -2060,6 +2104,149 @@ class _SearchResultNavigation extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// 卷末版權資訊：默認收起的「－ 版權資訊」列，展開顯示 CBETA 區塊文字。
+///
+/// 放在 `SelectionArea` 的選區之外（`SelectionContainer.disabled`），
+/// 不參與複製與選取→位移換算；列表最末的折疊展開也不影響前面區塊的
+/// layoutOffset，跳轉錨點不受影響。
+class _CopyrightFooter extends StatefulWidget {
+  const _CopyrightFooter({
+    required this.copyright,
+    required this.expanded,
+    required this.onToggle,
+  });
+
+  final ScriptureCopyright copyright;
+  final bool expanded;
+  final VoidCallback onToggle;
+
+  @override
+  State<_CopyrightFooter> createState() => _CopyrightFooterState();
+}
+
+class _CopyrightFooterState extends State<_CopyrightFooter> {
+  /// 連結的點擊手勢只在展開且有連結時存在；由本 State 持有並在
+  /// dispose／收起時釋放，避免 ListView 回收重建時每次 build 洩漏一個。
+  TapGestureRecognizer? _linkRecognizer;
+
+  @override
+  void dispose() {
+    _linkRecognizer?.dispose();
+    _linkRecognizer = null;
+    super.dispose();
+  }
+
+  Future<void> _openLink(BuildContext context, Uri uri) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!opened && context.mounted) {
+        messenger.showSnackBar(SnackBar(content: Text('無法開啟連結：$uri')));
+      }
+    } catch (error) {
+      if (!context.mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text('開啟連結失敗：$error')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final copyright = widget.copyright;
+    final expanded = widget.expanded;
+    final settings = scriptureDisplaySettings;
+    final muted = settings.textColor.withValues(alpha: 0.62);
+    final linkStyle = TextStyle(
+      fontFamily: 'Noto Sans TC',
+      fontSize: (settings.fontSize * 0.72).roundToDouble(),
+      color: settings.textColor.withValues(alpha: 0.85),
+      decoration: TextDecoration.underline,
+      decorationColor: muted,
+    );
+    final bodyStyle = TextStyle(
+      fontFamily: 'Noto Sans TC',
+      fontSize: (settings.fontSize * 0.72).roundToDouble(),
+      height: 1.6,
+      color: muted,
+    );
+    final hasTappableLink =
+        copyright.link != null && copyright.linkLabel.isNotEmpty && expanded;
+    if (!hasTappableLink && _linkRecognizer != null) {
+      // 收起或無連結：釋放上一次展開留下的手勢，等待下次重建。
+      _linkRecognizer!.dispose();
+      _linkRecognizer = null;
+    }
+    // 連結文字在原文行內；把該行的連結標籤替換成可點擊 span，
+    // 其餘文字保持原樣，展開後與官網版式一致。
+    List<Widget> paragraphs() {
+      final result = <Widget>[];
+      for (final line in copyright.lines) {
+        if (!hasTappableLink || !line.contains(copyright.linkLabel)) {
+          result.add(Text(line, style: bodyStyle));
+          continue;
+        }
+        final parts = line.split(copyright.linkLabel);
+        final recognizer = _linkRecognizer ??= TapGestureRecognizer()
+          ..onTap = () => _openLink(context, copyright.link!);
+        result.add(
+          Text.rich(
+            TextSpan(
+              style: bodyStyle,
+              children: [
+                for (var i = 0; i < parts.length; i++) ...[
+                  if (i > 0)
+                    TextSpan(
+                      text: copyright.linkLabel,
+                      style: linkStyle,
+                      recognizer: recognizer,
+                    ),
+                  if (parts[i].isNotEmpty) TextSpan(text: parts[i]),
+                ],
+              ],
+            ),
+          ),
+        );
+      }
+      return result;
+    }
+
+    return SelectionContainer.disabled(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
+            onTap: widget.onToggle,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                children: [
+                  Icon(
+                    expanded
+                        ? Icons.remove_circle_outline_rounded
+                        : Icons.add_circle_outline_rounded,
+                    size: 16,
+                    color: muted,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '版權資訊',
+                    style: TextStyle(
+                      fontFamily: 'Noto Sans TC',
+                      fontSize: (settings.fontSize * 0.74).roundToDouble(),
+                      fontWeight: FontWeight.w500,
+                      color: muted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (expanded) ...[const SizedBox(height: 4), ...paragraphs()],
+        ],
+      ),
+    );
+  }
 }
 
 class _JuanNavigation extends StatelessWidget {

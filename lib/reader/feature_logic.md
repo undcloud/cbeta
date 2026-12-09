@@ -17,6 +17,20 @@
   用户看不到切卷入口。`ListView` 因此从正文区块起（`itemCount = blocks.length + 1`，
   `blockIndex = index`，末项为 `_JuanNavigation`）；固定区在 `ListView` 之外，
   不影响 `_scheduleReaderScrollTo` 依区块 key/段落实测算出的命中位移；
+- **卷末版权信息**（`_CopyrightFooter`）：CBETA 每卷 HTML 末尾都带与 `#body` 平级的
+  `<div id='cbeta-copyright'>`（线上 `/stable/juans` 与离线 zip 皆有，实测覆盖各藏）。
+  `lib/scripture/copyright.dart` 的 `extractScriptureCopyright()` 用字符串级正则抽取
+  （不起 DOM、约 0.03 ms），在**主 isolate** 的取卷路径（`_loadCachedJuan` / `_loadJuanImpl`）
+  顺手调用，不进 parse isolate，避免 `Isolate.run` 返回值结构变动。
+  取卷结果因此是 `(lines, copyright)` 记录（`JuanContent`）：`copyright` 走独立字段、
+  **绝不进 `ScriptureLine` 列表**，所以 layout 位移、`buildScriptureSearchSource`、
+  sidx 索引偏移与关键字跳转全部不受影响，也无需重建索引或重下旧卷。
+  渲染在正文之后、`_JuanNavigation` 之前（`itemCount = blocks.length + (copyright == null ? 1 : 2)`），
+  默认收起、点击展开（`_copyrightExpanded` 只放 State，`_releaseRenderedJuan` 换卷重置）；
+  整块包在 `SelectionContainer.disabled` 里，不参与复制与选区→位移换算。
+  列表末项的折叠展开只改自身高度，不影响前面区块的 layoutOffset；
+  链接（版权宣告）由 `_CopyrightFooterState` 持有 `TapGestureRecognizer` 并在
+  dispose/收起时释放，避免 ListView 回收重建泄漏。
 - 点击固定经名标题（`reader-fixed-title`，`GestureDetector`）在卷首／卷末间来回跳：
   奇数次 `jumpTo(0)`、偶数次 `jumpTo(maxScrollExtent)`。计数 `_headerTapCount` 只是 State
   字段，**不写 SharedPreferences**，退出页面即释放；`_releaseRenderedJuan`（换卷/换经）
