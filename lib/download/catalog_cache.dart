@@ -253,6 +253,24 @@ bool catalogSupportsIsolate() =>
 @visibleForTesting
 bool? catalogIsolateOverride;
 
+/// 判斷 [query] 是否為 [title] 的保序子序列：查詢的每個字都按出現順序在
+/// 標題中找到即命中，允許中間隔字（如「地藏經」命中「地藏菩薩本願經」）。
+///
+/// 用 runes 逐字比較而非字串索引，避免「𡨋」這類增補平面字被 surrogate pair
+/// 拆壞。呼叫端傳入前應已 lowercase 歸一。空 query 由呼叫端自行擋掉。
+bool isOrderedSubsequence(String title, String query) {
+  if (query.isEmpty) return true;
+  final needle = query.runes.toList();
+  var i = 0;
+  for (final rune in title.runes) {
+    if (rune == needle[i]) {
+      i++;
+      if (i == needle.length) return true;
+    }
+  }
+  return false;
+}
+
 /// 優先本地已下載的版本，解碼失敗或為空時退回安裝包內的資產。
 ///
 /// 「本地檔損壞」的判定依據是解碼結果，所以這個判定跟著解碼一起放進
@@ -471,14 +489,18 @@ class CatalogCache extends ChangeNotifier {
       final workId = entry.work.toLowerCase();
       final title = entry.title.toLowerCase();
       // 經目查詢只按編號與書名匹配；作譯者／朝代有獨立的分頁入口。
-      if (!workId.contains(query) && !title.contains(query)) {
-        continue;
-      }
       var rank = 3;
       if (workId == query || title == query) {
         rank = 0;
       } else if (title.startsWith(query) || workId.startsWith(query)) {
         rank = 1;
+      } else if (!workId.contains(query) && !title.contains(query)) {
+        // 連續包含也沒命中時，放寬為保序子序列（rank 4）：查詢的每個字按
+        // 順序出現在書名中即可，允許中間隔字，讓「地藏經」這類口語簡稱能
+        // 命中《地藏菩薩本願經》。只對書名做，編號的子序列沒有意義。
+        // 命中結果不做特殊排序，沿用既有 (rank, 標題) 順序；按年代排序留待後續。
+        if (!isOrderedSubsequence(title, query)) continue;
+        rank = 4;
       }
       matches.add((rank, entry));
     }

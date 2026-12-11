@@ -451,7 +451,12 @@ Future<List<Map<String, dynamic>>> searchOfflineCatalog(
     final workTitle = localWorkTitle(lines);
     final title = workTitle.isNotEmpty ? workTitle : entry.key;
     final haystack = '$title ${entry.key}'.toLowerCase();
-    if (!haystack.contains(lowerNeedle)) continue;
+    // 與經目 searchWorks 同一套放寬規則：連續包含優先，沒命中再試保序子序列，
+    // 讓兩層（內建經目 / 散装本地卷）行為一致。
+    if (!haystack.contains(lowerNeedle) &&
+        !isOrderedSubsequence(haystack, lowerNeedle)) {
+      continue;
+    }
     results.add({
       'work': entry.key,
       'title': title,
