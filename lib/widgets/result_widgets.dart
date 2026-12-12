@@ -325,6 +325,8 @@ class WorkStickyHeader extends StatefulWidget {
     required this.onJuanTap,
     required this.onExpansionChanged,
     required this.scrollController,
+    this.titleOnly = false,
+    this.onOpenWork,
   });
 
   final ScriptureSearchResult result;
@@ -341,6 +343,11 @@ class WorkStickyHeader extends StatefulWidget {
   final ValueChanged<String> onJuanTap;
   final ValueChanged<bool> onExpansionChanged;
   final ScrollController scrollController;
+
+  /// 「僅匹配經目標題」模式：卡片沒有命中片段，點擊標題列直接開卷
+  /// （[onOpenWork]）而不是展開卷清單；圖示也換成書本+箭頭。
+  final bool titleOnly;
+  final VoidCallback? onOpenWork;
 
   @override
   State<WorkStickyHeader> createState() => _WorkStickyHeaderState();
@@ -609,7 +616,13 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
             description: widget.result.description,
             isExpanded: widget.isExpanded,
             scale: _textScale,
+            titleOnly: widget.titleOnly,
             onToggle: () {
+              // 經目模式：沒有片段可展開，點標題列＝直接開這部經。
+              if (widget.titleOnly) {
+                widget.onOpenWork?.call();
+                return;
+              }
               final newExpanded = !widget.isExpanded;
               // 點經名：展開要把這部經釘到視窗頂端（同卷列的 `_handleJuanTap`：
               // 先同步跳、再改狀態，避免 post-frame 先畫一幀跳下去的其他內容）。
@@ -799,12 +812,16 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.isExpanded,
     required this.scale,
     required this.onToggle,
+    this.titleOnly = false,
   });
 
   final GlobalKey headerKey;
   final String title;
   final String description;
   final bool isExpanded;
+
+  /// 經目模式：顯示書本圖示與右箭頭，點擊直接開卷而非展開。
+  final bool titleOnly;
 
   /// 系統字級（≥1）：標頭高度必須跟著放大，否則大字級下 Column 溢出、
   /// 釘選表頭蓋住下方內容（見 `_WorkStickyHeaderState._textScale`）。
@@ -845,7 +862,9 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
               child: Row(
                 children: [
                   Icon(
-                    isExpanded
+                    titleOnly
+                        ? Icons.menu_book_outlined
+                        : isExpanded
                         ? Icons.expand_less_rounded
                         : Icons.expand_more_rounded,
                     color: const Color(0xFF176B67),
@@ -879,6 +898,11 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
                       ],
                     ),
                   ),
+                  if (titleOnly)
+                    const Icon(
+                      Icons.chevron_right_rounded,
+                      color: Color(0xFF687671),
+                    ),
                 ],
               ),
             ),
@@ -893,6 +917,7 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
     return title != oldDelegate.title ||
         description != oldDelegate.description ||
         isExpanded != oldDelegate.isExpanded ||
+        titleOnly != oldDelegate.titleOnly ||
         scale != oldDelegate.scale;
   }
 }

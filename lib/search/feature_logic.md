@@ -479,7 +479,7 @@ Future<String> resolveSearchQuery(
 
 - 首页搜索同时发起全文关键字、经目检索与字典 key 检索；三个来源由 `_runKeywordSearch` 以 `unawaited(...)` **并行、异步各自落地**（各自维护 `isKeywordSearchPending`／`isCatalogSearchPending`／`isDictionarySearchPending` 与 `setState`），任一方先完成就先显示，不必等其它方；结果页仍在首页，不存在独立的「全文搜索页」入口；实测服务端与 Dart 客户端都能并行处理这些请求（同一批三个查询并行约 2 秒、串行约 5.5 秒），慢的原因不是并发冲突；
 - **輸入沒變的重複點擊直接無視**：`_executeSearch()` 在 `++requestToken` 之前先比 `rawInput` 與 `_lastSubmittedRawInput`，相同就 return（`_lastSubmittedRawInput` 只在真正送出全文搜尋時記錄，Goto 不記，所以同一條 Goto 連結可以再點）。不做這層攔截時，三條管線會全部重跑：結果先清空、字典分區要重解析整本（那就是「字典搜尋結果被重置」）、離線掃描還要重建會話，使用者看到的是卡好幾秒。改過輸入、`clearSearch()`（Logo／返回鍵清空）、空輸入才會真的重搜；「清空後再搜同一個字」是新搜尋，仍會發請求並先用 `FullTextSearchCache` 頂住畫面；
-- 首页搜索结果显示为三个可折叠分区：經目搜尋結果、字典搜尋結果、正文搜尋結果；每个分区标题下的内容整体向右缩进（经目内容左内边距 24；字典/正文分组标题与卡片左右内边距 40/40，宽度与经目内容范围一致，不占满屏幕宽度；正文分区再往內一層——卷級標頭左 48、卷內容卡左 56，右側維持 40，形成「經 40 → 卷 48 → 卷內容 56」階梯縮進），首页「上次閱讀位置／最近閱讀／我的書籤」列表内容同样左缩进 24，以形成层次；经目与字典分区初始各只显示 1 条，可分别展开全部；正文分区按「作品（一级）→ 卷（二级）」分组：先由 `_groupResultsByWork` 把**同一部作品（work）跨卷的多笔结果合并成一筆**（结果以 passages 的 work 为分组键），因此一级只展示去重后的作品目录；一级 `ExpansionTile`（`_WorkResultGroup`）**默认折叠且懒惰渲染**（只在该作品第一次展开时才构建二级与命中片段，避免正文结果一次性渲染卡顿），二级卷分组在展开后默认展开并列出该卷命中片段；離線掃描的結果本來就一部經一筆，`groupResultsByWork` 遇到作品鍵全唯一時直接回傳原清單，不再複製命中清單與結果物件（掃描 UI 每 500 ms 發布一次）；
+- 首页搜索结果显示为两个可折叠分区：字典搜尋結果、佛典搜尋結果（2026-12-11 起「經目搜尋結果」不再是独立分区，改由佛典分区筛选面板的「僅匹配經目標題」chip 驱动，见 11.6 节说明）；每个分区标题下的内容整体向右缩进（字典/佛典分组标题与卡片左右内边距 40/40，宽度与内容范围一致，不占满屏幕宽度；佛典分区再往內一層——卷級標頭左 48、卷內容卡左 56，右側維持 40），首页「上次閱讀位置／最近閱讀／我的書籤」列表内容同样左缩进 24，以形成层次；字典分区初始只显示 1 条，可展开全部；佛典分区按「作品（一级）→ 卷（二级）」分组：先由 `_groupResultsByWork` 把**同一部作品（work）跨卷的多笔结果合并成一筆**（结果以 passages 的 work 为分组键），因此一级只展示去重后的作品目录；一级 `ExpansionTile`（`_WorkResultGroup`）**默认折叠且懒惰渲染**（只在该作品第一次展开时才构建二级与命中片段，避免正文结果一次性渲染卡顿），二级卷分组在展开后默认展开并列出该卷命中片段；離線掃描的結果本來就一部經一筆，`groupResultsByWork` 遇到作品鍵全唯一時直接回傳原清單，不再複製命中清單與結果物件（掃描 UI 每 500 ms 發布一次）；
 - 字典分区使用 `FodictService.searchByKey` 依次尝试提交词、全简体、全繁体的第一个有结果写法，命中后点击条目在**当前结果列表中就地展开/收起完整释义**（不再弹窗）；词条名、摘要与展开后的释义都使用 `_scriptureTextStyle(scriptureDisplaySettings)`，跟随显示设置的字号、字体与行高，展开前后字号一致；字典检索失败只影响该分区，不阻止关键字与经目结果；
 - 首页经目分区**完全由本机回答**：先查 App 内建的完整经目（`CatalogCache.searchWorks`，只匹配书名与编号），没命中再看本地已储存经卷的经名，全程不发请求；「選擇佛經 → 經目查詢」分页才是「本地先铺 + 远端 `/search/toc` 合并」。两者都不搜正文（细节与理由见 11.6）；
 - 作译者查询只过滤作译者元数据；
@@ -939,7 +939,14 @@ return scriptureDisplaySettings.showSimplifiedText
 - `/stable/search/toc` 只有 `q` 参数，**完全忽略 `rows`／`start`／`limit`／`top`／`facet`**：实测一个常见单字回传 1177 笔、769 KB、耗时 56～79 秒，等它分页没有意义；
 - `_searchLocalCatalog(query)` 直接用 `lib/download/catalog_cache.dart` 的 `CatalogCache.instance`（内建全量 work/title/creators/juans metadata，解析 5 份 JSON 约 4.4 MB）做 `searchWorks(needle, limit: 200)`，**零流量、即时**；`initState` 里 `unawaited(CatalogCache.instance.load())` 先暖好，第一次搜索才不用等解析；
 - `searchWorks` **只按 `work`（編號）與 `title`（書名）匹配**，不再匹配 `creators`：目錄的 `creators` 是 `【…】` 裡的「朝代 + 譯者」（如「姚秦 佛陀耶舍 共 竺佛念 譯」），拿它参与匹配會讓人名與朝代變成經目結果裡的命中項（行尾顯示為「經目匹配 · 姚秦 佛陀耶舍譯」）；找翻譯者本來就有側欄的「作譯者」分頁（走 `CatalogCache.creators`），朝代有「年代」分頁，所以經目查詢不需要重複這件事。分檔：完全同名（rank 0）→ 前綴（rank 1）→ 連續包含（rank 3）→ **保序子序列（rank 4，新增）**。rank 4 用 `isOrderedSubsequence`（`lib/download/catalog_cache.dart`）判定：查詢的每個字按出現順序在書名中找到即命中，允許中間隔字，讓「地藏經」這類口語簡稱能命中《地藏菩薩本願經》。只對書名做（編號的子序列無意義），單字查詢時子序列等價於包含、不會多產出。**rank 4 命中不做特殊排序**，沿用既有 `(rank, 標題字典序)` 比較器；按譯者年代排序留待後續（多數作品缺朝代/译者，見對話記錄）。返回行仍保留 `byline`／`creators` 欄位供顯示與詳情使用；離線經目回退 `_searchOfflineCatalog` 的本地經卷匹配同樣是「書名 + work 編號」的連續包含優先、再試保序子序列（共用 `isOrderedSubsequence`），不含 byline；
-- `_loadCatalogSearchResults` 已经**完全不发网络请求**：`_searchLocalCatalog`（内建全量目录）没命中时，再看本地已储存经卷的 `_searchOfflineCatalog`，两步都是本机的；分区标题固定是「經目搜尋結果」，没有命中就显示「本地經目沒有書名含『X』的作品」；`_fetchCatalogSearchResults`、`_catalogSearchTimeout` 与 `catalogSearchIsLocal` 标记都已删除；
+- `_loadCatalogSearchResults` 已经**完全不发网络请求**：`_searchLocalCatalog`（内建全量目录）没命中时，再看本地已储存经卷的 `_searchOfflineCatalog`，两步都是本机的；`_fetchCatalogSearchResults`、`_catalogSearchTimeout` 与 `catalogSearchIsLocal` 标记都已删除；
+- **首页不再有独立的「經目搜尋結果」分区**（2026-12-11 合并）：经目命中改由筛选面板顶部的「**僅匹配經目標題（N）**」chip 驱动——勾选后正文分区直接展示经目命中列表（`_titleOnlyResults`，rank 0/1/3 → rank 4 顺序），不混入正文结果；`_runKeywordSearch` 在该模式下**跳过全文请求与离线扫描**（省电省流量），点卡片经目结果直接开卷（`_openTitleOnlyResult` → `resolveCatalogWorkPassage`，本地已有走本地、否则取线上首卷）。开关的两个方向都**不重发请求**：切到经目时把正文 `results`/计数备份到 `_keywordResultsBackup`，切回时原样还回（离線扫描会话也不拆，切回继续显示已扫到的部分；若切过去后换了查询词导致无备份，切回时补发一次 `_loadKeywordResults`）；
+- **chip 形态与持久化（2026-12-12）**：开关是一枚复用 `_FacetChip` 的 chip（与其他筛选值同风格，选中态带 ✓ 与高亮底色），标签为「僅匹配經目標題」、计数 `（N）`＝`catalogSearchResults.length`（勾选前就能看到书名命中数）；它是**模式切换**不是筛选值——不进 `FacetSelection`、不参与联动剪枝、不触发「套用」。面板不再显示 scopeLabel 范围说明行（`_facetScopeLabel` 已删，数目信息并入 chip）。勾选状态写入 SharedPreferences `search_title_only`（`lib/search/title_only_preference.dart`，独立于 `search_offline_only`）：`initState` 读回作为 `titleOnlySearch` 初值（若读回时已有搜索结果则走 `_onTitleOnlyToggled` 同步画面），**清空搜索与新查询都不重置该模式**，只有再点 chip 才改；下次启动/搜索直接走经目，不打全文、不扫本地；
+- **编号查询置顶合并（2026-12-12）**：佛典模式下输入**编号形状**（`^[A-Za-z]+\d+[A-Za-z]*$`，trim 后全匹配；实测 5713 个经目编号 100% 满足此形状、与 Goto 表达式零交集、无大小写折叠碰撞）时，`_pinnedCatalogCards` 把经目命中（`_titleOnlyResults`，`searchWorks` 对编号串只会命中 workId，天然无书名 rank3/4 噪音）**置顶**到正文分组列表之前：按正文结果的 work 去重，渲染时再按生效筛选（联网 applied／离线与经目 staged）过一轮 `_visiblePinnedCards`，卡片按"无片段"渲染成书本图标+点击开卷（同经目卡片形态）。**全文管线照常跑**——全量实测（tool/cbeta_all 4899 部/22047 卷）正文含任一编号的卷仅 0.08%、含自身编号的作品仅 2 部，但**不做拦截、不做精确查表**：半截编号（T018）与错号（T99999）也照常发全文请求/扫描，经目 0 命中时列表自然退化为纯正文。
+- **置顶卡片参与筛选统计（2026-12-12）**：`_facetDataFor(grouped, pinned: ...)` 把未过筛的置顶卡片并入 chips 口径，避免「卡片是玄奘译但『玄奘』chip 没算它／缺项」的分裂——**離線**：`_combinedWithPinned` 生成 `[...pinned, ...grouped]` 的稳定身份列表（同一对来源不重建，扫描发布不受影响）走既有联动剪枝；**聯網**：`mergeFacetCounts`（`search_facets.dart`）把 `_serverFacet` 与 `buildFacetData(pinned)` 按维度合并（同值计数相加、新值追加、作者 A 编号取并集，`fromServer` 以服务器为准），按「服务器身分 × 卡片身分」缓存。作者编号来源补全：`_CatalogFacetIndex` 建 `creatorsByWork` 的同一趟顺带产出 `name → Set<A 編號>`（`CreatorEntry.id` 与伺服端 `creators_with_id` 同源），`facetMetaOf` 的经目分支填入 `FacetMeta.creatorIdsByName`，联网套用作者筛选不再因映射不到编号而静默跳过该维度（同名不同人按名字聚合计数的既有口径不变）。统计行在正文为空但有置顶卡时显示「經目編號命中 N 部（全文搜尋中／全文無命中）」；经目模式不走此合并（列表本身就是经目）。Goto 判定仍最先，两种模式都生效；
+- **经目模式下筛选（藏经／部类／朝代／作译者）线上线下都即点即生效**：经目集合是本地全量（≤200），走与离线同一套联动剪枝（`_facetLocalFilter`、`_facetDataFor` 的 titleOnly 分支），**没有「套用篩選」按钮**（`deferApply` 为 false），facet 统计来源固定为 `buildFacetData`/`computeFacetDataContext` 而非 `_serverFacet`；
+- 经目结果转成 `ScriptureSearchResult`（`_catalogRowsToResults`）时只带 title/workId/byline，`passages` 留空＝「僅經目匹配」卡片；筛选用的 canon/category/dynasty/creators 由 `facetMetaOf` 按 `workId` 回查内建经目补齐，因此不需新数据源；
+- 正文 0 命中时筛选面板（含开关）也要显示（否则「地藏经」这类正文搜不到、需要勾经目开关的场景永远点不到）；
 - **本地查完也必须走完 `finally`**：整段包在外层 `try/finally` 里清 `isCatalogSearchPending`，因为 `_updateCombinedSearchError()` 与 `isLoading` 要等两个 pending 都结束才更新，卡在 `true` 会让全文逾时的提示信息完全不被显示（这是先前本地经目抢答后错误信息消失的原因）；
 - `/stable/search/toc` 只剩「選擇佛經 → 經目查詢」分页的 `_runTocSearch` 还在用：它先本地 `searchWorks` 铺满，再合并远端 `type == 'work'` 的行（远端优先、按 work 去重），请求失败时保留本地结果。要按人名／朝代查，用侧栏的「作譯者」「年代」分页，而不是首页搜索框。
 
@@ -1020,7 +1027,7 @@ return scriptureDisplaySettings.showSimplifiedText
 - 共享 `SearchInput` 实时候选浮层、历史列表、标记合并、点击只填充、提交/输入法处理；
 - 首页、卷内搜索、经目查询、作译者查询、词典查询的候选接入；
 - 首页与词典查询使用「选中候选 / 精确历史 / 首选 + key 命中统计」；
-- 首页结果分为经目 / 字典 / 正文三个可折叠分区；经目与字典初始各 1 条，可分别展开全部；正文分区按作品（一级，默认折叠且懒惰渲染）→ 卷（二级）分组；
+- 首页结果分为字典 / 佛典两个可折叠分区（2026-12-11 起经目不再是独立分区，改由佛典分区筛选面板的「僅匹配經目標題」chip 驱动）；字典初始 1 条可展开全部；佛典分区按作品（一级，默认折叠且懒惰渲染）→ 卷（二级）分组；
 - 词典查询记录 history + selection，且不执行 Goto；
 - 用户明确点选的词典候选不再做简繁字体回退；
 - 离线正文连续扫描（isolate 分块、300 ms 合并发布、暂停/恢复、路由转场期间抑制重建）与离线模式下才生效的作品卡片上限（见 11.4）；
@@ -1055,7 +1062,7 @@ return scriptureDisplaySettings.showSimplifiedText
 | 历史按使用频率优先 | 只允许原始输入完全相同的精确历史匹配 |
 | 整卷简繁转换 | 只转换界面文字；正文保持原文 |
 | 词典查询用候选对话框 | 词典页直接使用 `SearchInput` 实时候选面板 |
-| 首页结果混排 | 经目 / 字典 / 正文三个可折叠分区，前两者初始各 1 条，正文一级作品默认折叠并懒惰渲染，展开后显示卷分组与命中片段 |
+| 首页结果混排 | 字典 / 佛典两个可折叠分区（字典初始 1 条可展开）；佛典一级作品默认折叠并懒惰渲染，展开后显示卷分组与命中片段；经目命中改由「僅匹配經目標題」chip 在佛典分区内展示（见 11.6） |
 | 词典查询总是尝试简繁回退 | 明确点选候选时只查所选文字；未明确选择才回退 |
 
 ### 12.5 后续如果要扩展

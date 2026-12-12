@@ -259,6 +259,7 @@ class _CatalogFacetIndex {
   Map<String, String>? _dynastyByWork;
   List<DynastyEntry>? _dynastySource;
   Map<String, List<String>>? _creatorsByWork;
+  Map<String, Set<String>>? _creatorIdsByName;
   Map<String, CreatorEntry>? _creatorsSource;
 
   void _ensureDynasties(List<DynastyEntry> source) {
@@ -290,7 +291,15 @@ class _CatalogFacetIndex {
       return _creatorsByWork!;
     }
     final byWork = <String, List<String>>{};
+    // 同一趟順帶建「作者名 → A 編號集合」：經目派生的離線/卡片結果只有名字、
+    // 沒有線上那串 `creators_with_id`，缺這張表時联网套用作者篩選會因映射不到
+    // 編號而靜默跳過該維度。`CreatorEntry.id` 就是 CBETA 的 creator 編號，與
+    // 伺服端同源；一名對多編號（同名不同人／別名條目）全收，套用時逗號 OR。
+    final idsByName = <String, Set<String>>{};
     for (final entry in source.values) {
+      if (entry.name.isNotEmpty && entry.id.isNotEmpty) {
+        idsByName.putIfAbsent(entry.name, () => <String>{}).add(entry.id);
+      }
       for (final work in entry.works) {
         final names = byWork.putIfAbsent(work.work, () => <String>[]);
         // 同名出現在多個 CreatorEntry（別名條目）時只記一次，避免計數膨脹。
@@ -298,8 +307,15 @@ class _CatalogFacetIndex {
       }
     }
     _creatorsByWork = byWork;
+    _creatorIdsByName = idsByName;
     _creatorsSource = source;
     return byWork;
+  }
+
+  /// 作者名 → A 編號集合（與 [creatorsByWork] 同一趟建好，來源身分相同）。
+  Map<String, Set<String>> creatorIdsByName(Map<String, CreatorEntry> source) {
+    creatorsByWork(source); // 確保已建（同一個 identity 判斷）
+    return _creatorIdsByName ?? const {};
   }
 }
 
@@ -351,12 +367,21 @@ FacetMeta facetMetaOf(ScriptureSearchResult result, {bool useCatalog = true}) {
   if (entry == null && dynasty.isEmpty && creatorNames.isEmpty) {
     return FacetMeta.empty;
   }
+  // 經目派生的作者編號：與 creatorsByWork 同一趟建好的 name→A 編號表，
+  // 只取本部經作者名對應的部分（同名多編號全收，联网套用時逗號 OR）。
+  final allIds = creatorsMap.isEmpty
+      ? const <String, Set<String>>{}
+      : _catalogIndex.creatorIdsByName(creatorsMap);
   final meta = FacetMeta(
     // 經目沒有獨立的藏別欄位；CBETA 的 work 編號前綴就是藏別代碼。
     canon: _canonCodeOfWork(work),
     category: _cleanCategoryName(entry?.category ?? ''),
     dynasty: dynasty,
     creators: creatorNames,
+    creatorIdsByName: {
+      for (final name in creatorNames)
+        if (allIds[name] != null) name: allIds[name]!,
+    },
   );
   _catalogMetaCache[result] = meta;
   return meta;
@@ -531,6 +556,51 @@ FacetData buildFacetData(
     creatorIdsByName: creatorIds,
   );
 });
+
+/// 两份 facet 统计按维度合并：同值计数相加、新值追加、编号映射取并集。
+///
+/// 联网编号查询时，置顶的经目卡片不在服务器 facet 的统计口径里，chips 会
+/// 出现「卡片是玄奘译，但『玄奘』chip 没算它」甚至缺项的分裂；把卡片的本地
+/// 统计（`buildFacetData(pinnedCards)`）并进来，计数即「服务器全域命中 +
+/// 置顶卡片」，与套用后实际看到的列表一致。排序沿用 count↓/label↑；
+/// `fromServer` 以 base 为准（主体仍是伺服端精确值）。
+FacetData mergeFacetCounts(FacetData base, FacetData extra) {
+  if (extra.isEmpty) return base;
+  if (base.isEmpty) return extra;
+  List<FacetOption> mergedGroup(List<FacetOption> a, List<FacetOption> b) {
+    final counts = <String, int>{};
+    final labels = <String, String>{};
+    for (final option in [...a, ...b]) {
+      counts[option.value] = (counts[option.value] ?? 0) + option.count;
+      labels.putIfAbsent(option.value, () => option.label);
+    }
+    final options = [
+      for (final entry in counts.entries)
+        FacetOption(entry.key, labels[entry.key] ?? entry.key, entry.value),
+    ];
+    options.sort((left, right) {
+      final byCount = right.count.compareTo(left.count);
+      return byCount != 0 ? byCount : left.label.compareTo(right.label);
+    });
+    return options;
+  }
+
+  final creatorIds = <String, Set<String>>{};
+  base.creatorIdsByName.forEach(
+    (name, ids) => creatorIds.putIfAbsent(name, () => <String>{}).addAll(ids),
+  );
+  extra.creatorIdsByName.forEach(
+    (name, ids) => creatorIds.putIfAbsent(name, () => <String>{}).addAll(ids),
+  );
+  return FacetData(
+    canons: mergedGroup(base.canons, extra.canons),
+    categories: mergedGroup(base.categories, extra.categories),
+    dynasties: mergedGroup(base.dynasties, extra.dynasties),
+    creators: mergedGroup(base.creators, extra.creators),
+    creatorIdsByName: creatorIds,
+    fromServer: base.fromServer,
+  );
+}
 
 List<FacetOption> _sortedOptions(
   Map<String, int> counts,

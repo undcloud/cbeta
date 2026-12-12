@@ -16,12 +16,14 @@ class SearchFacetPanel extends StatelessWidget {
     required this.selection,
     required this.groupShownCounts,
     required this.matchedCount,
-    required this.scopeLabel,
     this.busy = false,
     this.deferApply = false,
     this.appliedCount = 0,
     this.canApply = false,
     this.canClear = false,
+    this.titleOnly = false,
+    this.titleOnlyCount = 0,
+    this.onToggleTitleOnly,
     required this.onToggleExpanded,
     required this.onToggleValue,
     required this.onApply,
@@ -39,9 +41,6 @@ class SearchFacetPanel extends StatelessWidget {
 
   /// 套用篩選後剩下的作品組數，用在標題旁的「符合 N 部」。
   final int matchedCount;
-
-  /// 統計範圍說明，由呼叫端組好（聯網＝全域服務端過濾、離線＝本地已找到）。
-  final String scopeLabel;
 
   /// 聯網篩選請求進行中為真：「套用篩選」按鈕顯示「套用中…」並暫時停用。
   /// chips 仍可點（繼續暫存選取不該被鎖住），併發請求由呼叫端的
@@ -62,6 +61,13 @@ class SearchFacetPanel extends StatelessWidget {
 
   /// 「清除篩選」按鈕是否可用（有暫存或已套用的選取）。
   final bool canClear;
+
+  /// 「僅匹配經目標題」開關狀態與當前經目命中數；`onToggleTitleOnly` 為 null
+  /// 時不顯示該 chip。開關是一枚與其他篩選值同風格的 chip（複用 `_FacetChip`），
+  /// 但語義是**模式切換**不是篩選值：不進 `FacetSelection`、不參與聯動剪枝。
+  final bool titleOnly;
+  final int titleOnlyCount;
+  final VoidCallback? onToggleTitleOnly;
 
   final VoidCallback onToggleExpanded;
   final void Function(FacetGroup group, String value) onToggleValue;
@@ -110,13 +116,22 @@ class SearchFacetPanel extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                scopeLabel,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: const Color(0xFF687671),
+              if (onToggleTitleOnly != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      _FacetChip(
+                        label: '僅匹配經目標題',
+                        count: titleOnlyCount,
+                        selected: titleOnly,
+                        onTap: onToggleTitleOnly!,
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(height: 8),
               if (data.isEmpty)
                 Text('目前結果尚無可篩選的中間資料', style: theme.textTheme.bodySmall)
               else
