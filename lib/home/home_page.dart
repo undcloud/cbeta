@@ -109,6 +109,28 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   /// 五千多張卡）；「顯示更多」每次再加這麼多。
   static const int browsePageSize = 200;
 
+  /// 結果排序（單選，`none`＝原目錄／伺服器序）。只在本地集合生效
+  /// （離線掃描／僅匹配經目標題／經目瀏覽／搜索前預覽），**聯網正文禁用**
+  /// （伺服器分頁，未載入作品命中數未知、年代只是局部序）。不持久化。
+  ResultSort _resultSort = ResultSort.none;
+
+  /// work → 朝代起始年索引，首次點「年代↑/↓」時懶建，按 `dynasties` 列表身分
+  /// 快取（經目重載才重建）。建表只是平鋪各朝代節點的 works（~5740 次迭代 +
+  /// 38 次 tryParse），亞毫秒，不進 initState 暖機路徑。
+  Map<String, int>? _eraYearIndex;
+  List<DynastyEntry>? _eraYearIndexSource;
+
+  Map<String, int> _ensureEraYearIndex() {
+    final dynasties = CatalogCache.instance.dynasties;
+    if (identical(dynasties, _eraYearIndexSource) && _eraYearIndex != null) {
+      return _eraYearIndex!;
+    }
+    final index = buildWorkEraYear(dynasties);
+    _eraYearIndex = index;
+    _eraYearIndexSource = dynasties;
+    return index;
+  }
+
   List<FodictEntry> dictionarySearchResults = const [];
   bool isDictionarySearchPending = false;
   String? dictionarySearchError;
@@ -407,6 +429,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   void _resetFacetState() {
     _facetsExpanded = false;
     _facetSelection = FacetSelection.empty;
+    // 排序不持久化、也不跨搜尋保留（換了關鍵字／模式，命中數與年代序都該
+    // 從頭選）；eraYear 索引本身按 dynasties 身分快取，不受影響、不重建。
+    _resultSort = ResultSort.none;
     _facetGroupShownCounts.clear();
     _facetData = FacetData.empty;
     _facetDataSource = const [];
@@ -1642,6 +1667,25 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
           // 需求 3：無論輸入是否空、是否在瀏覽模式，面板都顯示這個 chip
           // （瀏覽/預覽態點它不改列表：見 _onTitleOnlyToggled 的守卫）。
           onToggleTitleOnly: _onTitleOnlyToggled,
+          // 排序只在本地完整集合可用（localFilter＝離線/僅經目/瀏覽/搜索前
+          // 預覽，資料源都是本地全量）；聯網正文（伺服器分頁）兩者都禁用。
+          sort: _resultSort,
+          // 年代：任何本地集合都能排（卡片都有 workId，查經目得朝代）。
+          eraSortEnabled: localFilter,
+          // 命中數：只有離線正文掃描結果才帶 hitCount；僅經目／瀏覽／預覽的
+          // 卡片是經目命中（hitCount 恆 0），排了沒意義，故那些態禁用。
+          hitsSortEnabled: offlineSearchActive,
+          onSelectSort: (sort) => setState(() {
+            _resultSort = sort;
+            _filteredResultsCache = null;
+            _keywordBuiltGroups = 0;
+            keywordVisibleGroups = catalogBrowseMode
+                ? browsePageSize
+                : initialKeywordVisibleGroups;
+            if (sort == ResultSort.eraAsc || sort == ResultSort.eraDesc) {
+              _ensureEraYearIndex();
+            }
+          }),
           appliedCount: localFilter
               ? _facetSelection.length
               : _appliedFacetSelection.length,
@@ -1871,19 +1915,36 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       ? _facetSelection
       : _appliedFacetSelection;
 
-  /// 已生效篩選的摘要條：面板收起時顯示在搜尋框下方（字典分區之上）。
-  /// 顯示時機：有已提交關鍵字、或經目瀏覽模式（歡迎頁兩者皆無＝不掛）。
-  /// 首枚標籤恆為模式指示——「僅匹配經目標題」與「僅匹配正文」互斥、必出現
-  /// 一個（需求 2）；其後依序是生效篩選值（`_effectiveFacetSelection`）。
-  /// 純展示——不分組、不可點、沒有移除入口，要改條件得重開面板。
-  Widget _buildAppliedFilterSummary() {
+  /// 摘要條的全部標籤（首枚恆為模式指示「僅匹配經目標題／僅匹配正文」，其後
+  /// 是排序、生效篩選值）。摘要條渲染與「篩」按鈕徽標計數共用這一份，避免
+  /// 兩處各算各的而對不上。
+  List<String> get _summaryLabels {
     final selection = _effectiveFacetSelection;
-    final labels = <String>[
+    final sortLabel = resultSortLabel(_resultSort);
+    return [
       titleOnlySearch ? '僅匹配經目標題' : '僅匹配正文',
+      if (sortLabel.isNotEmpty) sortLabel,
       for (final group in FacetGroup.values)
         for (final value in selection.valuesOf(group))
           group == FacetGroup.canon ? canonDisplayName(value) : value,
     ];
+  }
+
+  /// 「篩」按鈕右上角徽標＝摘要裡「有意義的選項」數：僅匹配經目標題（勾了才
+  /// 算，未勾的「僅匹配正文」是預設態、不計）+ 排序（選了才算）+ 生效篩選值。
+  /// 即 `_summaryLabels.length` 減掉那枚預設模式標籤。
+  int get _filterBadgeCount =>
+      (titleOnlySearch ? 1 : 0) +
+      (_resultSort != ResultSort.none ? 1 : 0) +
+      _effectiveFacetSelection.length;
+
+  /// 已生效篩選的摘要條：面板收起時顯示在搜尋框下方（字典分區之上）。
+  /// 顯示時機：有已提交關鍵字、或經目瀏覽模式（歡迎頁兩者皆無＝不掛）。
+  /// 首枚標籤恆為模式指示——「僅匹配經目標題」與「僅匹配正文」互斥、必出現
+  /// 一個（需求 2）；接著是排序標籤（選了才顯示，僅本地集合可選）；其後依序
+  /// 是生效篩選值。純展示——不分組、不可點、沒有移除入口，要改條件得重開面板。
+  Widget _buildAppliedFilterSummary() {
+    final labels = _summaryLabels;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
       child: Wrap(
@@ -3192,7 +3253,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                     countScope: _fodictBaseDir,
                     anchorKey: searchFieldAnchorKey,
                     onFilterTap: _toggleFilterPanel,
-                    filterCount: _facetSelection.length,
+                    filterCount: _filterBadgeCount,
                   ),
                 ),
               ),
@@ -4263,9 +4324,24 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         : groupedAll;
     // 編號查詢：經目卡片置頂（已按正文 work 去重、按生效篩選過濾），
     // 全文結果照常排在後面。經目模式不走這裡（列表本身就是經目命中）。
+    // 排序只作用在正文分組（`groupedResults`），置頂的編號經目卡片恆在最前
+    // ——它是精確命中，不該被年代/命中序沖到中間去。
+    var bodyResults = groupedResults;
+    // 排序只在本地完整集合生效（聯網正文的排序 chip 已置灰，這裡再兜一道：
+    // 非本地模式忽略 _resultSort，維持伺服器序）。命中數排序在僅匹配經目／
+    // 瀏覽模式下那些卡片 hitCount 皆 0，退化成穩定原序，無副作用。
+    if (_resultSort != ResultSort.none && _facetLocalFilter) {
+      bodyResults = applyResultSort(
+        bodyResults,
+        _resultSort,
+        _resultSort == ResultSort.hitsAsc || _resultSort == ResultSort.hitsDesc
+            ? const {}
+            : _ensureEraYearIndex(),
+      );
+    }
     final displayResults = visiblePinned.isEmpty
-        ? groupedResults
-        : [...visiblePinned, ...groupedResults];
+        ? bodyResults
+        : [...visiblePinned, ...bodyResults];
     _keywordTotalGroups = displayResults.length;
     // 分帧泵：目标组数（keywordVisibleGroups）与实际渲染组数
     // （_keywordBuiltGroups）分离。一次建 10–20 张新卡在低端机单帧就要

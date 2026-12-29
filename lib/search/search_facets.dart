@@ -18,6 +18,44 @@ import 'search_api.dart';
 /// 四個篩選維度。新增只能加在末尾。
 enum FacetGroup { canon, category, dynasty, creator }
 
+/// 結果排序方式（單選，`none`＝維持原目錄／伺服器序）。
+///
+/// 只作用在**本地完整集合**（離線掃描／僅匹配經目標題／經目瀏覽／搜索前預覽）：
+/// - `eraAsc/eraDesc`：按朝代起始年（本地 `dynasty-works` 的朝代粒度，無年代者
+///   恆排末尾）；
+/// - `hitsAsc/hitsDesc`：按每部經的正文命中數（只有離線掃描有這個資料）。
+/// **聯網正文一律禁用四個排序**——伺服器是分頁返回的，未載入的作品命中數未知、
+/// 年代序也只是「已載入部分」的局部序，不接受這種「僅對已載入頁排序」的語義。
+enum ResultSort { none, eraAsc, eraDesc, hitsAsc, hitsDesc }
+
+/// 排序對應的摘要文案（摘要條用；面板 chip 用更短的「年代↑」等）。
+String resultSortLabel(ResultSort sort) => switch (sort) {
+  ResultSort.none => '',
+  ResultSort.eraAsc => '按年代升序',
+  ResultSort.eraDesc => '按年代降序',
+  ResultSort.hitsAsc => '按命中數升序',
+  ResultSort.hitsDesc => '按命中數降序',
+};
+
+/// work → 朝代起始年（公元前為負）。無朝代的 work 不進表（呼叫端按缺值墊底）。
+///
+/// 純函式：遍歷 `dynasties` 各節點，`start` 已是帶符號年份字串（`_buildDynasties`
+/// 從「唐 618 CE ~ 907 CE」抽出，公元前自帶負號），`int.tryParse` 即可。real
+/// 節點間無重複 work（實測 0 跨節點），重複出現取更早者兜底。呼叫端按
+/// `dynasties` 列表身分快取，經目重載才重建。
+Map<String, int> buildWorkEraYear(List<DynastyEntry> dynasties) {
+  final byWork = <String, int>{};
+  for (final entry in dynasties) {
+    final year = int.tryParse(entry.start.trim());
+    if (year == null) continue; // unknown 節點 start 為空
+    for (final work in entry.works) {
+      final existing = byWork[work.work];
+      if (existing == null || year < existing) byWork[work.work] = year;
+    }
+  }
+  return byWork;
+}
+
 /// 一個可點選的篩選值與其命中筆數。
 class FacetOption {
   const FacetOption(this.value, this.label, this.count);
@@ -803,4 +841,57 @@ bool _matches(FacetMeta meta, FacetSelection selection) {
 /// 測試用：清掉經目派生的索引快取，避免案例間互相污染。
 void debugResetFacetCaches() {
   _catalogIndex = _CatalogFacetIndex();
+}
+
+/// 結果對應的 work id（優先 `workId`，退回首個 passage 的 work）。
+String resultWorkIdOf(ScriptureSearchResult result) {
+  if (result.workId.isNotEmpty) return result.workId;
+  final work = result.passages.isEmpty
+      ? ''
+      : (result.passages.first.work ?? '');
+  return work;
+}
+
+/// 按 `sort` 對本地結果列表排序，回傳**新列表**（不改傳入）。
+///
+/// - `none` 或元素 <2 直接回傳原清單（同一實例，讓上層 identity 快取照常命中）。
+/// - 年代：有年代的按起始年排（升/降），**無年代者不受升/降影響、恆排末尾**；
+/// - 命中：按 `hitCount` 升/降。
+/// 兩者同值時都維持原序（用帶索引的裝飾子做穩定排序——Dart 的 `List.sort`
+/// 不稳定，不兜底會導致同朝代/同命中數的經每次翻頁亂跳）。
+List<ScriptureSearchResult> applyResultSort(
+  List<ScriptureSearchResult> input,
+  ResultSort sort,
+  Map<String, int> eraYearByWork,
+) {
+  if (sort == ResultSort.none || input.length < 2) return input;
+  final decorated = [
+    for (var i = 0; i < input.length; i++) (index: i, result: input[i]),
+  ];
+  final ascending = sort == ResultSort.eraAsc || sort == ResultSort.hitsAsc;
+  final byEra = sort == ResultSort.eraAsc || sort == ResultSort.eraDesc;
+  int compare(
+    ({int index, ScriptureSearchResult result}) a,
+    ({int index, ScriptureSearchResult result}) b,
+  ) {
+    if (byEra) {
+      final ya = eraYearByWork[resultWorkIdOf(a.result)];
+      final yb = eraYearByWork[resultWorkIdOf(b.result)];
+      // 無年代先分組墊底（升/降都放最後），有年代的組內再比年份。
+      if (ya == null && yb == null) return a.index.compareTo(b.index);
+      if (ya == null) return 1;
+      if (yb == null) return -1;
+      final byYear = ascending ? ya.compareTo(yb) : yb.compareTo(ya);
+      if (byYear != 0) return byYear;
+    } else {
+      final byHits = ascending
+          ? a.result.hitCount.compareTo(b.result.hitCount)
+          : b.result.hitCount.compareTo(a.result.hitCount);
+      if (byHits != 0) return byHits;
+    }
+    return a.index.compareTo(b.index);
+  }
+
+  decorated.sort(compare);
+  return [for (final d in decorated) d.result];
 }

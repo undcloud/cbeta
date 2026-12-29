@@ -24,6 +24,10 @@ class SearchFacetPanel extends StatelessWidget {
     this.titleOnly = false,
     this.titleOnlyCount = 0,
     this.onToggleTitleOnly,
+    this.sort = ResultSort.none,
+    this.eraSortEnabled = true,
+    this.hitsSortEnabled = true,
+    this.onSelectSort,
     this.showHeader = true,
     required this.onToggleExpanded,
     required this.onToggleValue,
@@ -69,6 +73,18 @@ class SearchFacetPanel extends StatelessWidget {
   final bool titleOnly;
   final int titleOnlyCount;
   final VoidCallback? onToggleTitleOnly;
+
+  /// 當前排序（單選）與四枚排序 chip 的回調。`onSelectSort` 為 null 時不顯示
+  /// 排序子區域。兩個維度各自有開關：
+  /// - `eraSortEnabled` false → 年代↑/↓ 置灰；
+  /// - `hitsSortEnabled` false → 命中↑/↓ 置灰。
+  /// 聯網正文兩者都 false（伺服器分頁，未載入作品命中數未知、年代只是局部序，
+  /// 不接受「僅對已載入頁排序」）；僅匹配經目標題／瀏覽／預覽只有本地經目卡片、
+  /// 沒有正文命中數，故只放開年代、命中置灰。
+  final ResultSort sort;
+  final bool eraSortEnabled;
+  final bool hitsSortEnabled;
+  final void Function(ResultSort sort)? onSelectSort;
 
   /// 抽屉用法設 false：跳過「篩選／已套用 N／符合 M 部」折疊標題列，直接
   /// 展開 chips 樹（抽屉本身就是展開態，再放一個收合開關沒有意義）。
@@ -138,6 +154,41 @@ class SearchFacetPanel extends StatelessWidget {
                     ],
                   ),
                 ),
+              if (onSelectSort != null) ...[
+                Padding(
+                  padding: const EdgeInsets.only(top: 4, bottom: 4),
+                  child: Text(
+                    '排序',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: const Color(0xFF687671),
+                    ),
+                  ),
+                ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final option in const [
+                      (ResultSort.eraAsc, '年代↑'),
+                      (ResultSort.eraDesc, '年代↓'),
+                      (ResultSort.hitsAsc, '命中↑'),
+                      (ResultSort.hitsDesc, '命中↓'),
+                    ])
+                      _FacetChip(
+                        label: option.$2,
+                        count: 0,
+                        showCount: false,
+                        selected: sort == option.$1,
+                        // 年代維度看 eraSortEnabled、命中維度看 hitsSortEnabled；
+                        // 置灰的點了沒反應（聯網正文 / 無命中資料的經目態）。
+                        disabled: !_sortEnabledFor(option.$1),
+                        onTap: () => onSelectSort!(
+                          sort == option.$1 ? ResultSort.none : option.$1,
+                        ),
+                      ),
+                  ],
+                ),
+              ],
               if (data.isEmpty)
                 Text('目前結果尚無可篩選的中間資料', style: theme.textTheme.bodySmall)
               else
@@ -199,6 +250,15 @@ class SearchFacetPanel extends StatelessWidget {
       ],
     );
   }
+
+  /// 該排序選項是否可用：年代維度看 [eraSortEnabled]、命中維度看
+  /// [hitsSortEnabled]。置灰的 chip 點了沒反應（聯網正文兩者皆 false；
+  /// 僅匹配經目標題／瀏覽／預覽沒有正文命中數，只命中維度 false）。
+  bool _sortEnabledFor(ResultSort sort) => switch (sort) {
+    ResultSort.eraAsc || ResultSort.eraDesc => eraSortEnabled,
+    ResultSort.hitsAsc || ResultSort.hitsDesc => hitsSortEnabled,
+    ResultSort.none => false,
+  };
 
   List<Widget> _buildGroup(BuildContext context, FacetGroup group) {
     final options = data.optionsOf(group);
@@ -359,6 +419,8 @@ class _FacetChip extends StatelessWidget {
     required this.count,
     required this.selected,
     this.dimmed = false,
+    this.disabled = false,
+    this.showCount = true,
     required this.onTap,
   });
 
@@ -369,6 +431,12 @@ class _FacetChip extends StatelessWidget {
   /// 已選但當前上下文 0 命中（聯動剪枝）：淡化顯示、計數留 (0)。
   final bool dimmed;
 
+  /// 整枚不可用（聯網正文的排序 chip）：淡化、無選中/移除圖標、點了沒反應。
+  final bool disabled;
+
+  /// 排序 chip 這類沒有計數的，設 false 隱藏右側 `(N)`。
+  final bool showCount;
+
   final VoidCallback onTap;
 
   @override
@@ -376,7 +444,9 @@ class _FacetChip extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     return Material(
-      color: dimmed
+      color: disabled
+          ? scheme.surfaceContainerHighest
+          : dimmed
           ? scheme.surfaceContainerHighest
           : selected
           ? scheme.primaryContainer
@@ -384,13 +454,13 @@ class _FacetChip extends StatelessWidget {
       borderRadius: BorderRadius.circular(20),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: onTap,
+        onTap: disabled ? null : onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (selected && !dimmed) ...[
+              if (selected && !dimmed && !disabled) ...[
                 Icon(
                   Icons.check_rounded,
                   size: 15,
@@ -398,7 +468,7 @@ class _FacetChip extends StatelessWidget {
                 ),
                 const SizedBox(width: 4),
               ],
-              if (dimmed) ...[
+              if (dimmed && !disabled) ...[
                 Icon(
                   Icons.remove_circle_outline_rounded,
                   size: 14,
@@ -409,7 +479,9 @@ class _FacetChip extends StatelessWidget {
               Text(
                 label,
                 style: theme.textTheme.labelMedium?.copyWith(
-                  color: dimmed
+                  color: disabled
+                      ? scheme.onSurfaceVariant.withValues(alpha: 0.4)
+                      : dimmed
                       ? scheme.onSurfaceVariant.withValues(alpha: 0.6)
                       : selected
                       ? scheme.onPrimaryContainer
@@ -417,15 +489,17 @@ class _FacetChip extends StatelessWidget {
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                 ),
               ),
-              const SizedBox(width: 4),
-              Text(
-                '($count)',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: selected
-                      ? scheme.onPrimaryContainer
-                      : const Color(0xFF8A948F),
+              if (showCount) ...[
+                const SizedBox(width: 4),
+                Text(
+                  '($count)',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: selected
+                        ? scheme.onPrimaryContainer
+                        : const Color(0xFF8A948F),
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
