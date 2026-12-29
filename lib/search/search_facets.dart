@@ -300,6 +300,111 @@ class _CatalogFacetIndex {
   Map<String, Set<String>>? _creatorIdsByName;
   Map<String, CreatorEntry>? _creatorsSource;
 
+  // ── chip 排序鍵（2026-12-29）：藏經/部類按目錄序、朝代/作譯者按年代 ──
+  Map<String, int>? _canonRank;
+  Map<String, int>? _categoryRank;
+  CatalogNode? _treeRankSource;
+  Map<String, int>? _dynastyYear;
+  List<DynastyEntry>? _dynastyYearSource;
+  Map<String, int>? _creatorYear;
+  Map<String, CreatorEntry>? _creatorYearCreatorsSource;
+  List<DynastyEntry>? _creatorYearDynastySource;
+  Map<String, int>? _eraYearByWork;
+  List<DynastyEntry>? _eraYearByWorkSource;
+
+  /// work → 朝代起始年（公元前負值）。與 buildWorkEraYear 同結果，這裡多一層
+  /// 按 `dynasties` 身分的快取，chip 排序與結果排序共用。
+  Map<String, int> eraYearByWork(List<DynastyEntry> source) {
+    if (identical(source, _eraYearByWorkSource) && _eraYearByWork != null) {
+      return _eraYearByWork!;
+    }
+    final built = buildWorkEraYear(source);
+    _eraYearByWork = built;
+    _eraYearByWorkSource = source;
+    return built;
+  }
+
+  /// 藏別代碼 → 目錄遍歷名次：按 cbetaTree 葉子遍歷序中各代碼**首次出現**的
+  /// 次序（T→X→其他藏，與 workOrder 同源），未收錄的代碼由呼叫端墊底。
+  /// 部類名 → 目錄名次：目錄樹第一層節點（標題「13 中觀部類 T30a,…」）的
+  /// 出現順序。兩張表同來源同趟建。
+  Map<String, int> canonRank(CatalogNode? tree) {
+    _ensureTreeRanks(tree);
+    return _canonRank!;
+  }
+
+  Map<String, int> categoryRank(CatalogNode? tree) {
+    _ensureTreeRanks(tree);
+    return _categoryRank!;
+  }
+
+  void _ensureTreeRanks(CatalogNode? tree) {
+    if (identical(tree, _treeRankSource) && _canonRank != null) return;
+    final canon = <String, int>{};
+    final category = <String, int>{};
+    if (tree != null) {
+      var next = 0;
+      for (final work in tree.collectWorkIds()) {
+        final code = _canonCodeOfWork(work);
+        if (code.isNotEmpty) canon.putIfAbsent(code, () => next++);
+      }
+      for (final department in tree.children) {
+        final name = _cleanCategoryName(department.label);
+        if (name.isEmpty) continue;
+        category.putIfAbsent(name, () => category.length);
+      }
+    }
+    _canonRank = canon;
+    _categoryRank = category;
+    _treeRankSource = tree;
+  }
+
+  /// 朝代名 → 起始年（BCE 負值）。unknown 節點 start 為空、不進表（墊底）。
+  Map<String, int> dynastyYear(List<DynastyEntry> source) {
+    if (identical(source, _dynastyYearSource) && _dynastyYear != null) {
+      return _dynastyYear!;
+    }
+    final map = <String, int>{};
+    for (final entry in source) {
+      final year = int.tryParse(entry.start.trim());
+      if (year == null) continue;
+      map.putIfAbsent(entry.name, () => year);
+    }
+    _dynastyYear = map;
+    _dynastyYearSource = source;
+    return map;
+  }
+
+  /// 作譯者名 → 推定年代：**其作品的最早朝代起始年**（作者→works→work→年）。
+  /// 近似值——粒度是朝代級（玄奘/義净同為 618），作品全無年代的作者不進表
+  /// （墊底）。來源身分取 creators 與 dynasties 兩者。
+  Map<String, int> creatorYear(
+    Map<String, CreatorEntry> creators,
+    List<DynastyEntry> dynasties,
+  ) {
+    if (identical(creators, _creatorYearCreatorsSource) &&
+        identical(dynasties, _creatorYearDynastySource) &&
+        _creatorYear != null) {
+      return _creatorYear!;
+    }
+    final eraByWork = eraYearByWork(dynasties);
+    final map = <String, int>{};
+    for (final entry in creators.values) {
+      int? best;
+      for (final work in entry.works) {
+        final year = eraByWork[work.work];
+        if (year != null && (best == null || year < best)) best = year;
+      }
+      if (best != null && entry.name.isNotEmpty) {
+        map.putIfAbsent(entry.name, () => best!);
+      }
+    }
+    _creatorYear = map;
+    _creatorYearCreatorsSource = creators;
+    _creatorYearDynastySource = dynasties;
+    return map;
+  }
+
   void _ensureDynasties(List<DynastyEntry> source) {
     if (_dynastyByWork != null && identical(source, _dynastySource)) return;
     final byWork = <String, String>{};
@@ -475,9 +580,12 @@ List<String> splitCreatorNames(String raw) {
 /// 命中。聚合後一個名字一顆 chip，計數求和、編號全收（套用時逗號 OR）。
 FacetData? buildFacetDataFromServer(Map<String, dynamic>? facetRaw) {
   if (facetRaw == null) return null;
+  final keys = currentFacetOrderKeys();
   return FacetData(
     canons: _fromServer(
       facetRaw['canon'],
+      group: FacetGroup.canon,
+      keys: keys,
       value: (e) => '${e['canon'] ?? ''}',
       label: (e) {
         final name = '${e['canon_name'] ?? ''}';
@@ -486,22 +594,26 @@ FacetData? buildFacetDataFromServer(Map<String, dynamic>? facetRaw) {
     ),
     categories: _fromServer(
       facetRaw['category'],
+      group: FacetGroup.category,
+      keys: keys,
       value: (e) => '${e['category_name'] ?? ''}',
       label: (e) => '${e['category_name'] ?? ''}',
     ),
     dynasties: _fromServer(
       facetRaw['dynasty'],
+      group: FacetGroup.dynasty,
+      keys: keys,
       value: (e) => '${e['dynasty'] ?? ''}',
       label: (e) => '${e['dynasty'] ?? ''}',
     ),
-    creators: _creatorsFromServer(facetRaw['creator']),
+    creators: _creatorsFromServer(facetRaw['creator'], keys),
     creatorIdsByName: _creatorIdsFromServer(facetRaw['creator']),
     fromServer: true,
   );
 }
 
-/// 同名 creator 條目合併：docs 求和，按聚合後的計數重排。
-List<FacetOption> _creatorsFromServer(Object? raw) {
+/// 同名 creator 條目合併：docs 求和，按固定序（推定年代）重排。
+List<FacetOption> _creatorsFromServer(Object? raw, FacetOrderKeys keys) {
   if (raw is! List) return const [];
   final counts = <String, int>{};
   for (final entry in raw) {
@@ -514,10 +626,9 @@ List<FacetOption> _creatorsFromServer(Object? raw) {
   final options = [
     for (final e in counts.entries) FacetOption(e.key, e.key, e.value),
   ];
-  options.sort((left, right) {
-    final byCount = right.count.compareTo(left.count);
-    return byCount != 0 ? byCount : left.label.compareTo(right.label);
-  });
+  options.sort(
+    (left, right) => compareFacetOptions(keys, FacetGroup.creator, left, right),
+  );
   return options;
 }
 
@@ -536,6 +647,8 @@ Map<String, Set<String>> _creatorIdsFromServer(Object? raw) {
 
 List<FacetOption> _fromServer(
   Object? raw, {
+  required FacetGroup group,
+  required FacetOrderKeys keys,
   required String Function(Map<String, dynamic> entry) value,
   required String Function(Map<String, dynamic> entry) label,
 }) {
@@ -549,10 +662,7 @@ List<FacetOption> _fromServer(
       FacetOption(key, label(entry), (entry['docs'] as num?)?.toInt() ?? 0),
     );
   }
-  options.sort((left, right) {
-    final byCount = right.count.compareTo(left.count);
-    return byCount != 0 ? byCount : left.label.compareTo(right.label);
-  });
+  options.sort((left, right) => compareFacetOptions(keys, group, left, right));
   return options;
 }
 
@@ -587,10 +697,10 @@ FacetData buildFacetData(
     }
   }
   return FacetData(
-    canons: _sortedOptions(canonCounts, canonDisplayName),
-    categories: _sortedOptions(categoryCounts, null),
-    dynasties: _sortedOptions(dynastyCounts, null),
-    creators: _sortedOptions(creatorCounts, null),
+    canons: _sortedOptions(canonCounts, canonDisplayName, FacetGroup.canon),
+    categories: _sortedOptions(categoryCounts, null, FacetGroup.category),
+    dynasties: _sortedOptions(dynastyCounts, null, FacetGroup.dynasty),
+    creators: _sortedOptions(creatorCounts, null, FacetGroup.creator),
     creatorIdsByName: creatorIds,
   );
 });
@@ -600,12 +710,17 @@ FacetData buildFacetData(
 /// 联网编号查询时，置顶的经目卡片不在服务器 facet 的统计口径里，chips 会
 /// 出现「卡片是玄奘译，但『玄奘』chip 没算它」甚至缺项的分裂；把卡片的本地
 /// 统计（`buildFacetData(pinnedCards)`）并进来，计数即「服务器全域命中 +
-/// 置顶卡片」，与套用后实际看到的列表一致。排序沿用 count↓/label↑；
-/// `fromServer` 以 base 为准（主体仍是伺服端精确值）。
+/// 置顶卡片」，与套用后实际看到的列表一致。排序沿用固定序（藏经/部類按目錄、
+/// 朝代/作譯者按年代）；`fromServer` 以 base 为准（主体仍是伺服端精确值）。
 FacetData mergeFacetCounts(FacetData base, FacetData extra) {
   if (extra.isEmpty) return base;
   if (base.isEmpty) return extra;
-  List<FacetOption> mergedGroup(List<FacetOption> a, List<FacetOption> b) {
+  final keys = currentFacetOrderKeys();
+  List<FacetOption> mergedGroup(
+    FacetGroup group,
+    List<FacetOption> a,
+    List<FacetOption> b,
+  ) {
     final counts = <String, int>{};
     final labels = <String, String>{};
     for (final option in [...a, ...b]) {
@@ -616,10 +731,9 @@ FacetData mergeFacetCounts(FacetData base, FacetData extra) {
       for (final entry in counts.entries)
         FacetOption(entry.key, labels[entry.key] ?? entry.key, entry.value),
     ];
-    options.sort((left, right) {
-      final byCount = right.count.compareTo(left.count);
-      return byCount != 0 ? byCount : left.label.compareTo(right.label);
-    });
+    options.sort(
+      (left, right) => compareFacetOptions(keys, group, left, right),
+    );
     return options;
   }
 
@@ -631,10 +745,14 @@ FacetData mergeFacetCounts(FacetData base, FacetData extra) {
     (name, ids) => creatorIds.putIfAbsent(name, () => <String>{}).addAll(ids),
   );
   return FacetData(
-    canons: mergedGroup(base.canons, extra.canons),
-    categories: mergedGroup(base.categories, extra.categories),
-    dynasties: mergedGroup(base.dynasties, extra.dynasties),
-    creators: mergedGroup(base.creators, extra.creators),
+    canons: mergedGroup(FacetGroup.canon, base.canons, extra.canons),
+    categories: mergedGroup(
+      FacetGroup.category,
+      base.categories,
+      extra.categories,
+    ),
+    dynasties: mergedGroup(FacetGroup.dynasty, base.dynasties, extra.dynasties),
+    creators: mergedGroup(FacetGroup.creator, base.creators, extra.creators),
     creatorIdsByName: creatorIds,
     fromServer: base.fromServer,
   );
@@ -643,8 +761,10 @@ FacetData mergeFacetCounts(FacetData base, FacetData extra) {
 List<FacetOption> _sortedOptions(
   Map<String, int> counts,
   String Function(String value)? labelOf,
+  FacetGroup group,
 ) {
   if (counts.isEmpty) return const [];
+  final keys = currentFacetOrderKeys();
   final options = [
     for (final entry in counts.entries)
       FacetOption(
@@ -653,10 +773,7 @@ List<FacetOption> _sortedOptions(
         entry.value,
       ),
   ];
-  options.sort((left, right) {
-    final byCount = right.count.compareTo(left.count);
-    return byCount != 0 ? byCount : left.label.compareTo(right.label);
-  });
+  options.sort((left, right) => compareFacetOptions(keys, group, left, right));
   return options;
 }
 
@@ -732,6 +849,7 @@ FacetContextResult computeFacetDataContext(
   FacetIndex index,
   FacetSelection selection,
 ) {
+  final keys = currentFacetOrderKeys();
   final options = <FacetGroup, List<FacetOption>>{};
   for (final group in FacetGroup.values) {
     // 自排除：算 G 組候選時無視 G 自己的選取。
@@ -752,10 +870,7 @@ FacetContextResult computeFacetDataContext(
         list.add(FacetOption(value, _facetValueLabel(group, value), count));
       }
     });
-    list.sort((left, right) {
-      final byCount = right.count.compareTo(left.count);
-      return byCount != 0 ? byCount : left.label.compareTo(right.label);
-    });
+    list.sort((left, right) => compareFacetOptions(keys, group, left, right));
     options[group] = list;
   }
   final fullCtx = _contextOf(index, selection, null);
@@ -841,6 +956,64 @@ bool _matches(FacetMeta meta, FacetSelection selection) {
 /// 測試用：清掉經目派生的索引快取，避免案例間互相污染。
 void debugResetFacetCaches() {
   _catalogIndex = _CatalogFacetIndex();
+}
+
+/// 依經目建一組「chip 排序鍵」查表（藏經/部類名次、朝代年、作者推定年）。
+/// 經目未載入時各表為空＝全部同鍵，退回計數/名稱序，不會報錯。
+class FacetOrderKeys {
+  const FacetOrderKeys({
+    this.canonRank = const {},
+    this.categoryRank = const {},
+    this.dynastyYear = const {},
+    this.creatorYear = const {},
+  });
+
+  final Map<String, int> canonRank;
+  final Map<String, int> categoryRank;
+  final Map<String, int> dynastyYear;
+  final Map<String, int> creatorYear;
+
+  /// 該組值的排序鍵（越小越前）；查不到給一个大數墊底。
+  int rank(FacetGroup group, String value) => switch (group) {
+    FacetGroup.canon => canonRank[value] ?? 0x7FFFFFFF,
+    FacetGroup.category => categoryRank[value] ?? 0x7FFFFFFF,
+    FacetGroup.dynasty => dynastyYear[value] ?? 0x7FFFFFFF,
+    FacetGroup.creator => creatorYear[value] ?? 0x7FFFFFFF,
+  };
+}
+
+/// 從全域 CatalogCache 讀當前經目，組出排序鍵。四個維度都改成**固定序**
+/// （藏經/部類按目錄、朝代/作譯者按年代從老到新），不再按命中數降序。
+/// 每次呼叫都現取經目引用（載入後自然生效）；查表本身在 `_CatalogFacetIndex`
+/// 內按身分快取，重複呼叫便宜。
+FacetOrderKeys currentFacetOrderKeys() {
+  final cache = CatalogCache.instance;
+  final dynasties = cache.dynasties;
+  return FacetOrderKeys(
+    canonRank: _catalogIndex.canonRank(cache.cbetaTree),
+    categoryRank: _catalogIndex.categoryRank(cache.cbetaTree),
+    dynastyYear: _catalogIndex.dynastyYear(dynasties),
+    creatorYear: _catalogIndex.creatorYear(cache.creators, dynasties),
+  );
+}
+
+/// 兩顆 chip 的固定序比較：先比排序鍵，同鍵再按計數降序、名稱升序兜底。
+/// `keys` 為 null 時退回純計數降序（無經目可參考的極端情況）。
+int compareFacetOptions(
+  FacetOrderKeys? keys,
+  FacetGroup group,
+  FacetOption a,
+  FacetOption b,
+) {
+  if (keys != null) {
+    final byRank = keys
+        .rank(group, a.value)
+        .compareTo(keys.rank(group, b.value));
+    if (byRank != 0) return byRank;
+  }
+  final byCount = b.count.compareTo(a.count);
+  if (byCount != 0) return byCount;
+  return a.label.compareTo(b.label);
 }
 
 /// 結果對應的 work id（優先 `workId`，退回首個 passage 的 work）。

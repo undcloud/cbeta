@@ -429,8 +429,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   void _resetFacetState() {
     _facetsExpanded = false;
     _facetSelection = FacetSelection.empty;
-    // 排序不持久化、也不跨搜尋保留（換了關鍵字／模式，命中數與年代序都該
-    // 從頭選）；eraYear 索引本身按 dynasties 身分快取，不受影響、不重建。
+    // 這裡是「清零」的原語：清空搜尋（clearSearch）會走到，篩選／排序全回
+    // 預設。換關鍵字重搜與切線上線下**不是**走這條——呼叫端（_runKeywordSearch
+    // ／_restartKeywordSearchForMode）先存後還，把上次的 staged/applied/排序
+    // 一併帶過來。eraYear 索引按 dynasties 身分快取，不受影響、不重建。
     _resultSort = ResultSort.none;
     _facetGroupShownCounts.clear();
     _facetData = FacetData.empty;
@@ -745,11 +747,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     // 白選。新結果還沒回來、無從檢查可用性，故原樣帶過去：把 staged 提升為
     // applied，讓這次自動重跑直接用「篩選 + 關鍵字」發請求／本地過濾——
     // 有快取（同字同篩選同模式）就頂屏，沒有就照帶參數發送。
-    final carriedSelection = _facetSelection;
+    final carriedStaged = _facetSelection;
+    final carriedApplied = _appliedFacetSelection;
+    final carriedSort = _resultSort;
     final carriedRegistry = Map<String, Set<String>>.of(_creatorIdRegistry);
     _resetFacetState();
-    _facetSelection = carriedSelection;
-    _appliedFacetSelection = carriedSelection;
+    _facetSelection = carriedStaged;
+    _appliedFacetSelection = carriedApplied;
+    _resultSort = carriedSort;
     _creatorIdRegistry.addAll(carriedRegistry);
     if (titleOnlySearch) {
       // 經目模式的列表來自本地內建目錄，與連網／離線無關：換模式不重跑
@@ -2169,20 +2174,22 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     if (!reuseOfflineScan) _stopOfflineScan();
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
-    // 搜索前在抽屉里预选的筛选条件要带进这次搜索（需求：搜索前设置筛选项，
-    // 输入关键字搜索即生效）。`_resetFacetState` 会清空选区，这里先存后恢复，
-    // 并把 staged 提升为 applied——联网首请求用 `_appliedServerFilters`。
-    // 只有使用者主动在抽屉选过（或浏览模式带过）时 carried 才非空，
-    // 普通连续换词搜索 carried 恒空，不会莫名继承上一次的筛选。
+    // 換關鍵字重搜時**保留上次的篩選條件與排序**（需求：搜完一個詞換另一個
+    // 詞，篩選不該被清空）。`_resetFacetState` 會清選區／排序／快取，這裡先
+    // 存後原樣還回——staged 與 applied 各自保留（聯網 applied 是「已套用」的
+    // 生效條件，首請求要用它帶參數；staged 是面板暫存態），排序也一併留下。
     // 作譯者維度需要 name→A 編號映射才能送伺服器，一併保留註冊表。
-    final carriedSelection = _facetSelection;
+    // 註：只有「清空搜尋」（clearSearch／Logo／返回鍵）才把篩選-reset回預設，
+    // 單純換關鍵字不重置。
+    final carriedStaged = _facetSelection;
+    final carriedApplied = _appliedFacetSelection;
+    final carriedSort = _resultSort;
     final carriedRegistry = Map<String, Set<String>>.of(_creatorIdRegistry);
     _resetFacetState();
-    if (carriedSelection.isNotEmpty) {
-      _facetSelection = carriedSelection;
-      _appliedFacetSelection = carriedSelection;
-      _creatorIdRegistry.addAll(carriedRegistry);
-    }
+    _facetSelection = carriedStaged;
+    _appliedFacetSelection = carriedApplied;
+    _resultSort = carriedSort;
+    _creatorIdRegistry.addAll(carriedRegistry);
     setState(() {
       submittedQuery = query;
       results = const [];
