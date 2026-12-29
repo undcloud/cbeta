@@ -59,6 +59,8 @@ class SearchField extends StatelessWidget {
     this.keyMatchCounter,
     this.countScope,
     this.anchorKey,
+    this.onFilterTap,
+    this.filterCount = 0,
   });
 
   final List<String> recentSearches;
@@ -69,6 +71,12 @@ class SearchField extends StatelessWidget {
   final KeyMatchCounter? keyMatchCounter;
   final String? countScope;
   final GlobalKey? anchorKey;
+
+  /// 搜尋鍵左邊的「篩」按鈕：打開篩選抽屉。null 時不顯示。
+  final VoidCallback? onFilterTap;
+
+  /// 暫存中的篩選條件數，顯示為按鈕右上角徽標；0 不顯示。
+  final int filterCount;
 
   @override
   Widget build(BuildContext context) {
@@ -123,6 +131,69 @@ class SearchField extends StatelessWidget {
                     icon: const Icon(Icons.close_rounded),
                   ),
           ),
+          if (onFilterTap != null)
+            Padding(
+              padding: const EdgeInsets.only(right: 2),
+              child: Tooltip(
+                message: displayText('結果篩選', context),
+                child: InkWell(
+                  onTap: onFilterTap,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Container(
+                          decoration: BoxDecoration(
+                            border: Border.all(color: const Color(0xFFB9AE99)),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          child: Text(
+                            '篩',
+                            style: const TextStyle(
+                              color: Color(0xFF176B67),
+                              fontWeight: FontWeight.w700,
+                              fontSize: 15,
+                            ),
+                          ),
+                        ),
+                        if (filterCount > 0)
+                          Positioned(
+                            right: -6,
+                            top: -6,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF176B67),
+                                borderRadius: BorderRadius.circular(9),
+                              ),
+                              child: Text(
+                                '$filterCount',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.all(5),
             child: IconButton.filled(

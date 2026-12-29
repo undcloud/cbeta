@@ -24,6 +24,7 @@ class SearchFacetPanel extends StatelessWidget {
     this.titleOnly = false,
     this.titleOnlyCount = 0,
     this.onToggleTitleOnly,
+    this.showHeader = true,
     required this.onToggleExpanded,
     required this.onToggleValue,
     required this.onApply,
@@ -69,6 +70,10 @@ class SearchFacetPanel extends StatelessWidget {
   final int titleOnlyCount;
   final VoidCallback? onToggleTitleOnly;
 
+  /// 抽屉用法設 false：跳過「篩選／已套用 N／符合 M 部」折疊標題列，直接
+  /// 展開 chips 樹（抽屉本身就是展開態，再放一個收合開關沒有意義）。
+  final bool showHeader;
+
   final VoidCallback onToggleExpanded;
   final void Function(FacetGroup group, String value) onToggleValue;
   final VoidCallback onApply;
@@ -104,13 +109,14 @@ class SearchFacetPanel extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _HeaderTile(
-          expanded: true,
-          selectedCount: appliedCount,
-          matchedCount: appliedCount == 0 ? null : matchedCount,
-          busy: busy,
-          onTap: onToggleExpanded,
-        ),
+        if (showHeader)
+          _HeaderTile(
+            expanded: true,
+            selectedCount: appliedCount,
+            matchedCount: appliedCount == 0 ? null : matchedCount,
+            busy: busy,
+            onTap: onToggleExpanded,
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
           child: Column(

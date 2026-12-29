@@ -92,7 +92,22 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
 
   /// 經目模式下篩選是**本地即時過濾**（線上線下都即點即生效，沒有「套用」），
   /// 與離線掃描走同一條路徑。
-  bool get _facetLocalFilter => offlineSearchActive || titleOnlySearch;
+  bool get _facetLocalFilter =>
+      offlineSearchActive || titleOnlySearch || catalogBrowseMode;
+
+  /// 「空關鍵字 + 篩選」的經目瀏覽模式：沒輸入查詢詞、但選了篩選條件時按搜尋
+  /// 進入。資料源是內建全量經目（`CatalogCache.allWorks`）按選取過濾，不发全文
+  /// 請求、不跑掃描。`submittedQuery` 仍為空，靠這個旗標驅動正文分區渲染瀏覽列表。
+  bool catalogBrowseMode = false;
+
+  /// 全量經目轉成的卡片列表（按 workOrder 藏→部→經序），瀏覽模式的資料源。
+  /// 按經目列表身分快取，避免每次 build 重建 5713 個結果物件。
+  List<ScriptureSearchResult>? _browseAllWorks;
+  Object? _browseAllWorksSource;
+
+  /// 瀏覽模式單次放行的作品上限（分帧泵之上再設一層硬頂，避免一次建滿
+  /// 五千多張卡）；「顯示更多」每次再加這麼多。
+  static const int browsePageSize = 200;
 
   List<FodictEntry> dictionarySearchResults = const [];
   bool isDictionarySearchPending = false;
@@ -226,79 +241,6 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   /// `groupedShown`＝目前實際要渲染的分組清單（離線＝本地過濾後、聯網＝
   /// results 本身），用在「符合 N 部」與範圍說明。
   ///
-  /// 聯網走 CBETA 網頁的兩層流程：chips 只**暫存**選取，按「套用篩選」才
-  /// 發帶參數請求（多個條件逐個點就會各打一次全域查詢，單字一次要幾秒）；
-  /// 離線是本地過濾、即點即生效，不顯示套用按鈕。
-  Widget _buildFacetPanel(List<ScriptureSearchResult> groupedShown) {
-    final offline = offlineSearchActive;
-    // 經目模式：本地全量集合，篩選即點即生效（線上線下都不要「套用」按鈕）。
-    final localFilter = offline || titleOnlySearch;
-    // 「符合 N 部」：離線＝本地過濾後的組數；聯網已套用篩選時 results 就是
-    // 服務端全域過濾的結果，但只載入了幾頁，用伺服端回的 totalFound 才是
-    // 全局數（未套用時不顯示這個數字）。
-    final onlineApplied = !localFilter && _appliedFacetSelection.isNotEmpty;
-    final matched = onlineApplied ? totalFound : groupedShown.length;
-    return SearchFacetPanel(
-      expanded: _facetsExpanded,
-      data: _facetData,
-      selection: _facetSelection,
-      groupShownCounts: _facetGroupShownCounts,
-      matchedCount: matched,
-      busy: _facetApplying,
-      deferApply: !localFilter,
-      titleOnly: titleOnlySearch,
-      titleOnlyCount: catalogSearchResults.length,
-      onToggleTitleOnly: _onTitleOnlyToggled,
-      appliedCount: localFilter
-          ? _facetSelection.length
-          : _appliedFacetSelection.length,
-      canApply:
-          !localFilter &&
-          _facetSelection.signature != _appliedFacetSelection.signature,
-      canClear: localFilter
-          ? _facetSelection.isNotEmpty
-          : _facetSelection.isNotEmpty || _appliedFacetSelection.isNotEmpty,
-      onToggleExpanded: () {
-        AppLog.op(
-          _facetsExpanded ? 'facet.close' : 'facet.open',
-          note: 'q=$submittedQuery',
-        );
-        setState(() {
-          _facetsExpanded = !_facetsExpanded;
-        });
-      },
-      onToggleValue: _onFacetValueToggled,
-      onApply: _onFacetApplyPressed,
-      onExpandGroup: (group) => setState(() {
-        final current =
-            _facetGroupShownCounts[group] ?? SearchFacetPanel.groupPreviewCount;
-        _facetGroupShownCounts[group] =
-            current + SearchFacetPanel.groupExpandStep;
-      }),
-      onCollapseGroup: (group) => setState(() {
-        _facetGroupShownCounts.remove(group);
-      }),
-      onClear: () {
-        if (localFilter) {
-          setState(() {
-            _facetSelection = FacetSelection.empty;
-            _facetGroupShownCounts.clear();
-            _filteredResultsCache = null;
-          });
-          return;
-        }
-        if (_facetSelection.isEmpty && _appliedFacetSelection.isEmpty) return;
-        AppLog.op('facet.clear');
-        setState(() {
-          _facetSelection = FacetSelection.empty;
-          _facetGroupShownCounts.clear();
-          _facetApplying = true;
-        });
-        unawaited(_applyFacetSelection(FacetSelection.empty));
-      },
-    );
-  }
-
   /// 點選篩選值。
   ///
   /// - **離線**：本地過濾即點即生效（速度很快，不需要確認按鈕）。
@@ -771,9 +713,49 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _stopOfflineScan();
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
-    // 連網／離線的 metadata 來源不同（線上自帶、離線查經目），舊選取可能
-    // 一筆都對不上，換模式時一併清掉。
+    // 連網／離線切換保留篩選條件（2026-12-13）：舊實現在這裡清掉選取，因為
+    // 兩邊 metadata 來源不同（線上自帶、離線查經目）。但四個維度的取值其實是
+    // 同一套詞表（canon 取 work 前綴、category 經 `_cleanCategoryName` 對齊線上
+    // facet、dynasty/creator 反查經目正表），跨模式可沿用，清掉反而讓使用者
+    // 白選。新結果還沒回來、無從檢查可用性，故原樣帶過去：把 staged 提升為
+    // applied，讓這次自動重跑直接用「篩選 + 關鍵字」發請求／本地過濾——
+    // 有快取（同字同篩選同模式）就頂屏，沒有就照帶參數發送。
+    final carriedSelection = _facetSelection;
+    final carriedRegistry = Map<String, Set<String>>.of(_creatorIdRegistry);
     _resetFacetState();
+    _facetSelection = carriedSelection;
+    _appliedFacetSelection = carriedSelection;
+    _creatorIdRegistry.addAll(carriedRegistry);
+    if (titleOnlySearch) {
+      // 經目模式的列表來自本地內建目錄，與連網／離線無關：換模式不重跑
+      // 全文管線（那會白白发一次被模式開關跳過的請求），只把經目列表放
+      // 回去並保留篩選，面板即時過濾刷新。
+      setState(() {
+        results = _titleOnlyResults;
+        totalFound = results.length;
+        totalTermHits = 0;
+        totalHitVolumes = 0;
+        hasMore = false;
+        isLoading = false;
+        isKeywordSearchPending = false;
+        offlineSearchActive = false;
+        keywordSearchError = null;
+        loadMoreError = null;
+        connectionFailurePrompt = false;
+        serverSlowHint = false;
+        offlineVolumesMissing = false;
+        _filteredResultsCache = null;
+        _groupedResultsCache = null;
+        _groupedResultsSource = const [];
+        _groupedResultsSignature = null;
+        _facetData = FacetData.empty;
+        _facetDataSource = const [];
+        _facetIndex = null;
+        _facetIndexSource = null;
+        _facetContextKey = null;
+      });
+      return;
+    }
     setState(() {
       results = const [];
       keywordSearchError = null;
@@ -1344,9 +1326,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       );
     }
     if (resultsScrollController.position.extentAfter >= 400) return;
-    // 離線掃描／經目模式的結果是自己累積上來的本地完整集合，捲到底就再放行
-    // 一頁作品卡片（經目模式 hasMore 恆為 false，不會誤走 loadMore）。
-    if (offlineSearchActive || titleOnlySearch) {
+    // 離線掃描／經目模式／經目瀏覽的結果是自己累積上來的本地完整集合，捲到底
+    // 就再放行一頁作品卡片（經目模式 hasMore 恆為 false，不會誤走 loadMore）。
+    if (offlineSearchActive || titleOnlySearch || catalogBrowseMode) {
       _revealMoreKeywordGroups();
       return;
     }
@@ -1397,9 +1379,23 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     String rawInput,
     String? selectedQuery,
   ) async {
+    // 按搜尋＝收起篩選面板、改顯示摘要條（需求 1）：放在最前面，所以這次
+    // 點擊即使被下面的「輸入沒變」攔截、或走聯網的「再點＝套用」路徑，面板
+    // 也一律收合，摘要條緊接著在同一位置出現。
+    if (_facetsExpanded) setState(() => _facetsExpanded = false);
     // 輸入沒變就再點一次搜尋：全文、經目、字典三條管線會全部重跑，畫面上的結果
     // 先被清空、字典還要重解析整本，看起來就是卡好幾秒。這種點擊當沒發生過。
-    if (rawInput.isNotEmpty && rawInput == _lastSubmittedRawInput) return;
+    // 例外（2026-12-13）：聯網正文模式下若抽屜裡有「尚未套用」的暫存篩選
+    // （staged ≠ applied），再點搜尋鍵等價於點「套用篩選」——用當前關鍵字
+    // 帶篩選參數重發一次全域請求，而不是把這次點擊吞掉。
+    if (rawInput.isNotEmpty && rawInput == _lastSubmittedRawInput) {
+      if (!_facetLocalFilter &&
+          _facetSelection.signature != _appliedFacetSelection.signature) {
+        AppLog.op('search', note: 'net→apply');
+        _onFacetApplyPressed();
+      }
+      return;
+    }
     AppLog.op('search', note: offlineMode ? 'off' : 'net');
     PerfLog.mark(
       'search.submit',
@@ -1412,6 +1408,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     if (rawInput.isEmpty) {
       _lastSubmittedRawInput = '';
       setState(() {
+        // 按搜尋＝收起篩選面板（需求 1）：空輸入分支不經 `_resetFacetState`
+        // （要保留選區給瀏覽模式），收合在這裡自己做。
+        _facetsExpanded = false;
         submittedQuery = '';
         results = const [];
         catalogSearchResults = const [];
@@ -1434,8 +1433,21 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         offlineVolumesMissing = false;
         connectionFailurePrompt = false;
         serverSlowHint = false;
+        catalogBrowseMode = false;
       });
+      // 空關鍵字但選了篩選條件 → 進入經目瀏覽模式（全量經目按選取過濾，
+      // 不发全文請求），並自動勾上「僅匹配經目標題」。
+      // 空關鍵字 + 空篩選維持原行為：回歡迎頁，**不因 chip 持久化為勾選
+      // 就展示全量經目**（chip 偏好只影響之後帶關鍵字的搜尋）。
+      if (_facetSelection.isNotEmpty || _appliedFacetSelection.isNotEmpty) {
+        unawaited(_enterCatalogBrowse());
+      }
       return;
+    }
+
+    // 有關鍵字：退出經目瀏覽模式，回到正常搜尋流。
+    if (catalogBrowseMode) {
+      setState(() => catalogBrowseMode = false);
     }
 
     // Goto 只作用于首页关键字搜索，且必须早于简繁转换。
@@ -1544,6 +1556,258 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     return applyFacetSelection(pinned, selection);
   }
 
+  /// 瀏覽模式的資料源：內建全量經目 → 卡片列表，按 `workOrder`（CBETA 藏→部→經
+  /// 目錄序）排。按經目載入身分快取，經目重載（換版）才重建。
+  List<ScriptureSearchResult> _browseCatalogResults() {
+    final cache = CatalogCache.instance;
+    final works = cache.allWorks;
+    if (identical(works, _browseAllWorksSource) && _browseAllWorks != null) {
+      return _browseAllWorks!;
+    }
+    final order = cache.workOrder;
+    final entries = [
+      for (final work in works)
+        (
+          result: ScriptureSearchResult(
+            title: '${work.work} ${work.title}'.trim(),
+            description: work.creators,
+            passages: const [],
+            workId: work.work,
+          ),
+          rank: order[work.work] ?? 0x7FFFFFFF,
+        ),
+    ];
+    entries.sort((a, b) => a.rank.compareTo(b.rank));
+    final built = [for (final e in entries) e.result];
+    _browseAllWorks = built;
+    _browseAllWorksSource = works;
+    return built;
+  }
+
+  /// 「篩」按鈕：開合內嵌在搜尋框下方的篩選面板（不推路由——抽屜式
+  /// `showGeneralDialog` 會觸發「被整頁蓋住」保護，把離線掃描 pause 掉並
+  /// 拆 worker 池；面板內嵌則搜尋完全不受打斷）。
+  void _toggleFilterPanel() {
+    AppLog.op('facet.sheet', note: 'q=$submittedQuery');
+    setState(() => _facetsExpanded = !_facetsExpanded);
+  }
+
+  /// 內嵌篩選面板：掛在搜尋框與字典分區之間，展開時常態顯示 chips 樹
+  /// （無折疊標題列）。
+  ///
+  /// 面板與主頁共用同一份 `_facetSelection`/`_facetData` 狀態：瀏覽/離線/經目
+  /// 模式下點 chip 即點即生效（畫面即時過濾），聯網+關鍵字模式沿用
+  /// 「暫存→套用」兩步（套用後面板保持展開，方便繼續調整）。
+  ///
+  /// 尚未搜索（空關鍵字、未進入瀏覽）時以**全量經目**當候選／聯動統計來源
+  /// （`previewBrowse`）：否則 chips 資料源是空的 results，用戶點不到任何
+  /// 條件，「空輸入+篩選」無從觸發。此態同樣隱藏「僅匹配經目標題」開關
+  /// （還沒有關鍵字可比對標題；瀏覽模式本來就是經目）。
+  Widget _buildEmbeddedFacetPanel() {
+    final browse = catalogBrowseMode;
+    final previewBrowse = browse || submittedQuery.isEmpty;
+    final localFilter = _facetLocalFilter || previewBrowse;
+    final grouped = previewBrowse
+        ? _browseCatalogResults()
+        : _groupedSearchResults();
+    final pinned = browse
+        ? const <ScriptureSearchResult>[]
+        : _pinnedCatalogCards(grouped);
+    final shown = localFilter ? _filteredSearchResults(grouped) : grouped;
+    final data = _facetDataFor(grouped, pinned: pinned);
+    final onlineApplied = !localFilter && _appliedFacetSelection.isNotEmpty;
+    final matched = onlineApplied
+        ? totalFound
+        : (pinned.isEmpty ? shown.length : shown.length + pinned.length);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+      child: Card(
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        child: SearchFacetPanel(
+          expanded: true,
+          showHeader: false,
+          data: data,
+          selection: _facetSelection,
+          groupShownCounts: _facetGroupShownCounts,
+          matchedCount: matched,
+          busy: _facetApplying,
+          deferApply: !localFilter,
+          titleOnly: titleOnlySearch,
+          // 瀏覽模式沒有關鍵字可比對書名，chip 計數改顯示當前篩選命中數；
+          // 其餘場景用經目命中快取（勾選前即可見）。
+          titleOnlyCount: browse
+              ? _browseMatchedCount
+              : catalogSearchResults.length,
+          // 需求 3：無論輸入是否空、是否在瀏覽模式，面板都顯示這個 chip
+          // （瀏覽/預覽態點它不改列表：見 _onTitleOnlyToggled 的守卫）。
+          onToggleTitleOnly: _onTitleOnlyToggled,
+          appliedCount: localFilter
+              ? _facetSelection.length
+              : _appliedFacetSelection.length,
+          canApply:
+              !localFilter &&
+              _facetSelection.signature != _appliedFacetSelection.signature,
+          canClear: localFilter
+              ? _facetSelection.isNotEmpty
+              : _facetSelection.isNotEmpty || _appliedFacetSelection.isNotEmpty,
+          onToggleExpanded: () => setState(() => _facetsExpanded = false),
+          onToggleValue: _onFacetValueToggled,
+          onApply: _onFacetApplyPressed,
+          onExpandGroup: (group) => setState(() {
+            final current =
+                _facetGroupShownCounts[group] ??
+                SearchFacetPanel.groupPreviewCount;
+            _facetGroupShownCounts[group] =
+                current + SearchFacetPanel.groupExpandStep;
+          }),
+          onCollapseGroup: (group) =>
+              setState(() => _facetGroupShownCounts.remove(group)),
+          onClear: () {
+            if (localFilter) {
+              setState(() {
+                _facetSelection = FacetSelection.empty;
+                _appliedFacetSelection = FacetSelection.empty;
+                _facetGroupShownCounts.clear();
+                _filteredResultsCache = null;
+                if (browse) {
+                  // 瀏覽模式清空篩選＝退出瀏覽，回歡迎頁。
+                  _facetApplying = false;
+                  catalogBrowseMode = false;
+                  results = const [];
+                  totalFound = 0;
+                  return;
+                }
+              });
+              return;
+            }
+            if (_facetSelection.isEmpty && _appliedFacetSelection.isEmpty) {
+              return;
+            }
+            AppLog.op('facet.clear');
+            setState(() {
+              _facetSelection = FacetSelection.empty;
+              _facetGroupShownCounts.clear();
+              _facetApplying = true;
+            });
+            unawaited(_applyFacetSelection(FacetSelection.empty));
+          },
+        ),
+      ),
+    );
+  }
+
+  /// 進入經目瀏覽模式：全量經目進 `results`，套用當前選取（staged 立即生效並
+  /// 同步為 applied——本模式沒有「伺服器套用」概念）。facet 統計走聯動剪枝，
+  /// 資料源就是這份全量列表。
+  Future<void> _enterCatalogBrowse() async {
+    // 經目資產通常已在首幀後暖好；未載入完（冷啟動極快按搜尋）先等一下，
+    // 否則列表會假空。
+    try {
+      await CatalogCache.instance.load();
+    } catch (_) {
+      // 載入失敗時列表為空，空態文案提示即可。
+    }
+    if (!mounted) return;
+    // 空輸入按搜尋＝經目瀏覽：自動勾上開關並記住（下次帶關鍵字搜尋沿用）。
+    unawaited(saveSearchTitleOnly(true));
+    _stopOfflineScan();
+    _serverSlowTimer?.cancel();
+    _serverSlowTimer = null;
+    setState(() {
+      catalogBrowseMode = true;
+      submittedQuery = '';
+      // 空輸入按搜尋＝經目瀏覽：自動勾上「僅匹配經目標題」（含持久化），
+      // 讓面板與之後帶關鍵字的搜尋都保持這個模式。
+      titleOnlySearch = true;
+      results = _browseCatalogResults();
+      _appliedFacetSelection = _facetSelection;
+      _facetApplying = false;
+      keywordSearchError = null;
+      errorMessage = null;
+      isLoading = false;
+      isKeywordSearchPending = false;
+      isCatalogSearchPending = false;
+      dictionarySearchResults = const [];
+      isDictionarySearchPending = false;
+      offlineSearchActive = false;
+      offlineVolumesMissing = false;
+      connectionFailurePrompt = false;
+      serverSlowHint = false;
+      // 瀏覽模式的候選與計數全部來自本地經目，正文殘留的伺服器 facet 不適用。
+      _serverFacet = null;
+      totalFound = results.length;
+      totalTermHits = 0;
+      totalHitVolumes = 0;
+      hasMore = false;
+      nextStart = 0;
+      keywordSectionExpanded = true;
+      dictionarySectionExpanded = true;
+      keywordVisibleGroups = browsePageSize;
+      _keywordTotalGroups = 0;
+      _keywordBuiltGroups = 0;
+      _expandedWorkKey = null;
+      _expandedJuanKey = null;
+      _groupedResultsCache = null;
+      _groupedResultsSource = const [];
+      _groupedResultsSignature = null;
+      _filteredResultsCache = null;
+      _facetData = FacetData.empty;
+      _facetDataSource = const [];
+      _facetIndex = null;
+      _facetIndexSource = null;
+      _facetContextKey = null;
+      _facetMergeBase = null;
+      _facetMergePinnedSource = null;
+      _facetMergeData = null;
+      _combinedList = null;
+      _combinedBodySource = null;
+      _combinedPinnedSource = null;
+    });
+    if (resultsScrollController.hasClients) {
+      resultsScrollController.jumpTo(0);
+    }
+  }
+
+  /// 離線搜尋分區標題的「N 部」：有生效篩選時用篩後組數，否則用整輪
+  /// 掃描數（`totalFound`）。走 `_filteredResultsCache`，點選篩選才重算。
+  int get _offlineFilteredWorkCount {
+    if (_facetSelection.isEmpty) return totalFound;
+    return _filteredSearchResults(_groupedSearchResults()).length;
+  }
+
+  /// 瀏覽模式下當前篩選命中的作品數（走同一份 `_filteredResultsCache`，
+  /// 點選篩選時才重算，每幀讀取是恒等快取命中）。分區標題與統計列都用它，
+  /// 避免顯示未經篩選的全量 5713 誤導。
+  int get _browseMatchedCount =>
+      _filteredSearchResults(_groupedSearchResults()).length;
+
+  /// 離線筛选后的 (部, 卷, 筆)：對篩選後列表做一次 O(n) 求和，不重掃。
+  /// - 部＝篩後組數；卷＝每部命中過的卷號（pendingHits 按卷去重＋passages
+  ///   的卷號併集）；筆＝各 result 的 hitCount 相加（pendingHits 的 count
+  ///   總和與它同口徑）。
+  /// 只在離線且有生效篩選時用；無篩選或聯網（伺服器已回篩後全域計數）
+  /// 直接沿用 totalFound/totalHitVolumes/totalTermHits。
+  ({int works, int volumes, int hits}) _offlineFilteredCounts(
+    List<ScriptureSearchResult> filtered,
+  ) {
+    var volumes = 0;
+    var hits = 0;
+    for (final result in filtered) {
+      hits += result.hitCount;
+      final juans = <String>{};
+      for (final hit in result.pendingHits) {
+        juans.add(hit.juan);
+      }
+      for (final passage in result.passages) {
+        final juan = passage.juan ?? '';
+        if (juan.isNotEmpty) juans.add(juan);
+      }
+      volumes += juans.isEmpty ? 1 : juans.length;
+    }
+    return (works: filtered.length, volumes: volumes, hits: hits);
+  }
+
   /// 經目命中列（`searchWorks` 的 map）→ 正文分區用的結果物件。
   ///
   /// 只帶標題／編號／署名，`passages` 留空＝「僅經目匹配」卡片（點擊直接開卷，
@@ -1566,16 +1830,135 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     ];
   }
 
+  /// 切換經目／正文模式後保留仍可用的篩選值：只留「切換前後都選得到」的
+  /// 條件——值在新模式資料源的 facet 選項裡仍然存在（被選中的值切換前必然
+  /// 可選，所以只需查切換後）。新模式資料源裡消失的值（例如正文命中沒有、
+  /// 只有經目才有的朝代）丟棄，不會殘留一個篩掉全部結果的死條件。
+  /// 新模式（經目/離線）都是 staged=生效的本地過濾，保留後列表立即按
+  /// 新條件刷新（不重掃、不重發請求）；聯網正文模式保留的是暫存選取，
+  /// 要按「套用」或下次搜索才發請求。
+  FacetSelection _retainStillAvailable(
+    FacetSelection previous,
+    List<ScriptureSearchResult> newSource,
+  ) {
+    if (previous.isEmpty) return FacetSelection.empty;
+    if (newSource.isEmpty) return FacetSelection.empty;
+    final data = buildFacetData(newSource);
+    _registerCreatorIds(data);
+    Set<String> keep(FacetGroup group) {
+      final available = {
+        for (final option in data.optionsOf(group)) option.value,
+      };
+      return {
+        for (final value in previous.valuesOf(group))
+          if (available.contains(value)) value,
+      };
+    }
+
+    return FacetSelection(
+      canons: keep(FacetGroup.canon),
+      categories: keep(FacetGroup.category),
+      dynasties: keep(FacetGroup.dynasty),
+      creators: keep(FacetGroup.creator),
+    );
+  }
+
+  /// 目前**生效**的篩選選取：本地過濾模式（離線／僅經目／瀏覽／搜索前預覽）
+  /// staged＝生效；聯網正文用 applied——摘要條與畫面資料一致，未套用的
+  /// 暫存只由「篩」按鈕徽標提示，不進摘要（使用者需求 a：摘要＝生效選取）。
+  FacetSelection get _effectiveFacetSelection =>
+      _facetLocalFilter || submittedQuery.isEmpty
+      ? _facetSelection
+      : _appliedFacetSelection;
+
+  /// 已生效篩選的摘要條：面板收起時顯示在搜尋框下方（字典分區之上）。
+  /// 顯示時機：有已提交關鍵字、或經目瀏覽模式（歡迎頁兩者皆無＝不掛）。
+  /// 首枚標籤恆為模式指示——「僅匹配經目標題」與「僅匹配正文」互斥、必出現
+  /// 一個（需求 2）；其後依序是生效篩選值（`_effectiveFacetSelection`）。
+  /// 純展示——不分組、不可點、沒有移除入口，要改條件得重開面板。
+  Widget _buildAppliedFilterSummary() {
+    final selection = _effectiveFacetSelection;
+    final labels = <String>[
+      titleOnlySearch ? '僅匹配經目標題' : '僅匹配正文',
+      for (final group in FacetGroup.values)
+        for (final value in selection.valuesOf(group))
+          group == FacetGroup.canon ? canonDisplayName(value) : value,
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final label in labels)
+            IgnorePointer(
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF176B67).withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: const Color(0xFF176B67).withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.filter_alt_rounded,
+                      size: 13,
+                      color: Color(0xFF176B67),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      label,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF176B67),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   /// 切換「僅匹配經目標題」。
   ///
   /// 兩個方向都**不重發請求**：經目命中是本地即時的，正文結果切過去時先備份、
   /// 切回時原樣還回（離線掃描會話也不拆，切回繼續顯示已掃到的部分）。
+  /// 已選的篩選條件**跨切換保留**（見 [_retainStillAvailable]）：切換前後
+  /// 都還選得到的值自動保持選中，新模式下本地即時過濾刷新列表，不重掃。
   void _onTitleOnlyToggled() {
     AppLog.op('facet.titleOnly', note: titleOnlySearch ? '-' : '+');
+    // 瀏覽模式（空輸入按搜尋進入）列表本來就是經目，chip 恆為選中；
+    // 這裡點它當沒發生——取消勾選既沒有可切回的正文結果（空查詢），
+    // 也不該把持久偏好翻成「關」。
+    if (catalogBrowseMode) return;
+    final previousSelection = _facetSelection;
     // 記住選擇：下次啟動／下次搜尋沿用這個模式（clearSearch／新查詢都不重置它）。
     unawaited(saveSearchTitleOnly(!titleOnlySearch));
+    // 搜索前預覽（空關鍵字、尚未進入瀏覽）：還沒有任何列表可切換，只翻模式
+    // 旗標與持久化，**保留已暫存的篩選條件**給之後的搜尋（走備份/切換邏輯
+    // 會因新資料源為空而把選區清掉，這裡必須繞開）。
+    if (submittedQuery.isEmpty) {
+      setState(() => titleOnlySearch = !titleOnlySearch);
+      return;
+    }
     if (!titleOnlySearch) {
-      // 正文 → 經目：暫存正文狀態，列表換成經目命中。
+      // 正文 → 經目：暫存正文狀態，列表換成經目命中。篩選值保留仍在新
+      // 資料源（經目命中）裡選得到的部分，經目模式 staged=生效，立即過濾。
+      final retained = _retainStillAvailable(
+        previousSelection,
+        _titleOnlyResults,
+      );
       _keywordResultsBackup = results;
       _keywordBackupNextStart = nextStart;
       _keywordBackupTotalFound = totalFound;
@@ -1604,7 +1987,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         _expandedJuanKey = null;
         keywordVisibleGroups = initialKeywordVisibleGroups;
         _keywordBuiltGroups = 0;
-        _facetSelection = FacetSelection.empty;
+        _facetSelection = retained;
         _facetGroupShownCounts.clear();
         _filteredResultsCache = null;
         _facetData = FacetData.empty;
@@ -1625,7 +2008,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     final backup = _keywordResultsBackup;
     if (backup == null) {
       // 切過去之後才換了查詢詞：這一輪沒發過全文請求（經目模式跳過），
-      // 此時沒有可還回的結果，改由這裡補發一次正文搜尋。
+      // 此時沒有可還回的結果，改由這裡補發一次正文搜尋。舊選取無從檢查
+      // 在新結果裡是否仍可選（結果還沒回來），原樣帶過去：聯網直接作為
+      // applied 讓首請求帶篩選參數，離線由 staged 過濾掃描結果。
       setState(() {
         titleOnlySearch = false;
         results = const [];
@@ -1639,7 +2024,8 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         _expandedJuanKey = null;
         keywordVisibleGroups = initialKeywordVisibleGroups;
         _keywordBuiltGroups = 0;
-        _facetSelection = FacetSelection.empty;
+        _facetSelection = previousSelection;
+        _appliedFacetSelection = previousSelection;
         _facetGroupShownCounts.clear();
         _filteredResultsCache = null;
         _facetData = FacetData.empty;
@@ -1673,7 +2059,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _expandedJuanKey = null;
       keywordVisibleGroups = initialKeywordVisibleGroups;
       _keywordBuiltGroups = 0;
-      _facetSelection = FacetSelection.empty;
+      // 篩選值保留切換後（正文備份列表）仍選得到的部分：離線 staged=生效，
+      // 立即過濾刷新；聯網只回填暫存，要用「套用篩選」才重發請求。
+      _facetSelection = _retainStillAvailable(previousSelection, backup);
       _facetGroupShownCounts.clear();
       _filteredResultsCache = null;
       _facetData = FacetData.empty;
@@ -1720,7 +2108,20 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     if (!reuseOfflineScan) _stopOfflineScan();
     _serverSlowTimer?.cancel();
     _serverSlowTimer = null;
+    // 搜索前在抽屉里预选的筛选条件要带进这次搜索（需求：搜索前设置筛选项，
+    // 输入关键字搜索即生效）。`_resetFacetState` 会清空选区，这里先存后恢复，
+    // 并把 staged 提升为 applied——联网首请求用 `_appliedServerFilters`。
+    // 只有使用者主动在抽屉选过（或浏览模式带过）时 carried 才非空，
+    // 普通连续换词搜索 carried 恒空，不会莫名继承上一次的筛选。
+    // 作譯者維度需要 name→A 編號映射才能送伺服器，一併保留註冊表。
+    final carriedSelection = _facetSelection;
+    final carriedRegistry = Map<String, Set<String>>.of(_creatorIdRegistry);
     _resetFacetState();
+    if (carriedSelection.isNotEmpty) {
+      _facetSelection = carriedSelection;
+      _appliedFacetSelection = carriedSelection;
+      _creatorIdRegistry.addAll(carriedRegistry);
+    }
     setState(() {
       submittedQuery = query;
       results = const [];
@@ -2644,6 +3045,8 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       catalogSearchResults = const [];
       showAllCatalogResults = false;
       // titleOnlySearch 是持久化的模式偏好，清空搜尋不重置它。
+      // 但經目瀏覽模式（空關鍵字+篩選）是查詢態，清空要退出。
+      catalogBrowseMode = false;
       _titleOnlyResults = const [];
       _keywordResultsBackup = null;
       dictionarySearchResults = const [];
@@ -2724,10 +3127,10 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     final backgroundOnBack =
         !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
     return PopScope<Object?>(
-      canPop: !backgroundOnBack && submittedQuery.isEmpty,
+      canPop: !backgroundOnBack && submittedQuery.isEmpty && !catalogBrowseMode,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (submittedQuery.isNotEmpty) {
+        if (submittedQuery.isNotEmpty || catalogBrowseMode) {
           clearSearch();
         } else if (backgroundOnBack) {
           unawaited(moveTaskToBack());
@@ -2788,14 +3191,27 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                           ),
                     countScope: _fodictBaseDir,
                     anchorKey: searchFieldAnchorKey,
+                    onFilterTap: _toggleFilterPanel,
+                    filterCount: _facetSelection.length,
                   ),
                 ),
               ),
-              if (submittedQuery.isEmpty)
+              // 篩選面板內嵌在搜尋框與結果分區之間（不推路由，
+              // 搜尋/掃描照常進行）。
+              if (_facetsExpanded)
+                SliverToBoxAdapter(child: _buildEmbeddedFacetPanel()),
+              // 面板收起後，把「生效中」的篩選條件以不可點的摘要標籤展示
+              // 在同一位置（字典分區之上）。有已提交關鍵字、或處於經目瀏覽
+              // 模式時顯示；首枚是模式標籤（僅匹配經目標題／僅匹配正文，
+              // 互斥必現其一）。歡迎頁（無關鍵字、非瀏覽）不掛。
+              if (!_facetsExpanded &&
+                  (catalogBrowseMode || submittedQuery.isNotEmpty))
+                SliverToBoxAdapter(child: _buildAppliedFilterSummary()),
+              if (submittedQuery.isEmpty && !catalogBrowseMode)
                 SliverToBoxAdapter(child: _buildWelcome(context)),
-              if (submittedQuery.isEmpty)
+              if (submittedQuery.isEmpty && !catalogBrowseMode)
                 SliverToBoxAdapter(child: _buildHomeSections(context)),
-              if (submittedQuery.isEmpty)
+              if (submittedQuery.isEmpty && !catalogBrowseMode)
                 SliverToBoxAdapter(child: _buildFeedbackButton(context)),
               ..._buildResultSlivers(context),
             ],
@@ -3015,7 +3431,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   );
 
   List<Widget> _buildResultSlivers(BuildContext context) {
-    if (submittedQuery.isEmpty) {
+    if (submittedQuery.isEmpty && !catalogBrowseMode) {
       return const [];
     }
 
@@ -3097,9 +3513,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       ),
     ];
 
-    // 字典分区：使用 sticky header
-    _searchLog('building dictionary section');
-    slivers.addAll(_buildDictionarySectionSlivers(context));
+    // 字典分区：使用 sticky header。經目瀏覽模式沒有關鍵字，字典無從命中，跳過。
+    if (!catalogBrowseMode) {
+      _searchLog('building dictionary section');
+      slivers.addAll(_buildDictionarySectionSlivers(context));
+    }
 
     // 關鍵詞分區：掛在 `_offlineResultsTick` 上，掃描每次發布只重建這一段，
     // 上面兩個靜止分區（經目／字典）不跟著重排。卡片再按 workKey 復用實例
@@ -3561,7 +3979,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
     if (!_facetsExpanded) return _facetData;
     final combined = _combinedWithPinned(grouped, pinned);
-    if (offlineSearchActive) {
+    // 離線掃描、經目瀏覽、以及「搜索前抽屉預覽」（空關鍵字、尚未進入瀏覽，
+    // 資料源是全量經目）都走聯動剪枝：選一個條件後其他組立刻只剩仍有命中的
+    // 值、計數跟著上下文走。預覽態若走普通 buildFacetData，chip 計數不會随
+    // 已選條件聯動收窄，用戶看不到「唐之後還有哪些譯者」。
+    if (offlineSearchActive || catalogBrowseMode || submittedQuery.isEmpty) {
+      // 離線掃描與經目瀏覽都是本地完整集合，走聯動剪枝：選一個條件後其他組
+      // 立刻只剩仍有命中的值、計數跟著上下文走。瀏覽模式的資料源是全量經目
+      // （_browseCatalogResults），索引按列表身分建一次、點選只走 posting 交集。
       if (!identical(combined, _facetIndexSource)) {
         _facetIndex = buildFacetIndex(combined);
         _facetIndexSource = combined;
@@ -3627,7 +4052,11 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                     Expanded(
                       child: Text(
                         displayText(
-                          titleOnlySearch ? '經目搜尋結果' : '佛典搜尋結果',
+                          catalogBrowseMode
+                              ? '經目瀏覽結果'
+                              : titleOnlySearch
+                              ? '經目搜尋結果'
+                              : '佛典搜尋結果',
                           context,
                         ),
                         style: theme.textTheme.titleMedium?.copyWith(
@@ -3636,7 +4065,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                       ),
                     ),
                     Text(
-                      titleOnlySearch
+                      catalogBrowseMode
+                          ? '經目'
+                          : titleOnlySearch
                           ? '經目'
                           : offlineMode
                           ? '本地'
@@ -3649,6 +4080,8 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                     Text(
                       waitingForIndexUpdate
                           ? '索引更新中'
+                          : catalogBrowseMode
+                          ? '$_browseMatchedCount 部'
                           : titleOnlySearch
                           ? isCatalogSearchPending &&
                                     catalogSearchResults.isEmpty
@@ -3657,7 +4090,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                           : isKeywordSearchPending
                           ? '搜尋中…'
                           : offlineSearchActive
-                          ? '$totalFound 部'
+                          ? '$_offlineFilteredWorkCount 部'
                           : '$totalFound 筆',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: const Color(0xFF687671),
@@ -3742,7 +4175,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                 child: Padding(
                   padding: const EdgeInsets.all(16),
                   child: Text(
-                    titleOnlySearch
+                    catalogBrowseMode
+                        ? '目前篩選條件下沒有符合的作品，請調整篩選。'
+                        : titleOnlySearch
                         ? '本地經目沒有書名含「$submittedQuery」的作品'
                         : offlineSearchActive
                         ? '離線模式下，本地已儲存的經目與經文中找不到「$submittedQuery」'
@@ -3760,18 +4195,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
           ),
         );
       }
-      // 面板要一直出現（不只是已有篩選時）：正文 0 命中正是需要勾「僅匹配
-      // 經目標題」的時候，藏起來就永遠點不到。連線失敗／本地無經卷時不顯示。
-      if (!connectionFailurePrompt && !offlineVolumesMissing) {
-        slivers.add(
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
-              child: _buildFacetPanel(const []),
-            ),
-          ),
-        );
-      }
+      // 篩選面板內嵌在搜尋框正下方（build 的 slivers 列表），這裡不用重複掛。
       if (offlineSearchActive && !titleOnlySearch) {
         slivers.add(
           SliverToBoxAdapter(
@@ -3786,16 +4210,31 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
 
     // 搜索结果统计
+    // 離線且有生效篩選時，部/卷/筆改對篩後列表求和（totalFound 等是整輪掃描
+    // 的口徑，篩選後不隨之變）；聯網套用是服務端重查，三個數已是篩後全域值。
+    final offlineFilterActive =
+        offlineSearchActive && _facetSelection.isNotEmpty;
+    final filteredCounts = offlineFilterActive
+        ? _offlineFilteredCounts(_filteredSearchResults(groupedAll))
+        : null;
     slivers.add(
       SliverToBoxAdapter(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(40, 12, 24, 0),
           child: Text(
-            titleOnlySearch
+            catalogBrowseMode
+                ? '經目瀏覽：篩選命中 $_browseMatchedCount 部'
+                : titleOnlySearch
                 ? '「$submittedQuery」經目搜尋：找到 $totalFound 部'
                 : results.isEmpty
                 ? '「$submittedQuery」經目編號命中 ${visiblePinned.length} 部'
                       '（${isKeywordSearchPending ? '全文搜尋中' : '全文無命中'}）'
+                : offlineFilterActive
+                ? '「$submittedQuery」離線搜尋（已篩選）：'
+                      '${filteredCounts!.works} 部、'
+                      '${filteredCounts.volumes} 卷，'
+                      '共 ${filteredCounts.hits} 處出現'
+                      '${hasMore ? '（已掃描 $offlineScannedVolumes/$offlineTotalVolumes 卷）' : ''}'
                 : offlineSearchActive
                 ? '「$submittedQuery」離線搜尋：已找到 $totalFound 部、'
                       '$totalHitVolumes 卷，共 $totalTermHits 處出現'
@@ -3811,53 +4250,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       ),
     );
 
-    // Work 列表，每个 work 使用 sticky header
-    // 篩選面板放在統計列之後、清單之前。面板預設收起，收起時只畫一列標題
-    // （`_facetDataFor` 直接回舊值、不掃表）；只有展開後才算統計。
-    //
-    // 出現條件：
-    // - **聯網**：首搜的 `facet=1` 一回來就顯示——哪怕目前只載入了 1 部作品。
-    //   （真機案例：搜「一」首頁 20 行全是 T0001 的 20 卷，分組後只剩 1 組，
-    //   舊的 `length>1` 門檻讓按鈕不出現、要滑著「載入更多」凑够两部才有；
-    //   但聯網套用是服務端全域重查，候選與計數都是全域的，1 組也有意義。）
-    //   facet 尚未回來／失敗時退回舊門檻（本地近似值只有 1 組時篩選無意義）。
-    // - **離線**：候選與過濾都是本地資料，只有 1 部時篩選沒有意義，維持
-    //   `length>1`；多一列標題也會把唯一卡片推出捲動快取區（測試 600px 實測）。
-    // - 兩者共通：已有套用的篩選時總是要顯示（篩成 0～1 部仍要有清除入口）。
+    // Work 列表，每个 work 使用 sticky header。篩選面板內嵌在搜尋框正下方
+    // （build 的 slivers 列表），不再夾在統計列與清單之間。
     // groupedAll 已在函式開頭算過（置頂去重要用）。
-    // 已套用（聯網）／已生效（離線／經目模式）的篩選可能把結果壓到 0～1 部，
-    // 這時仍要顯示面板，才有「清除／重新套用」的入口。
-    final hasAppliedFilter = _facetLocalFilter
-        ? _facetSelection.isNotEmpty
-        : _appliedFacetSelection.isNotEmpty;
-    // 聯網首搜的 facet=1 已回來（全域候選與計數就緒），一部作品也值得顯示。
-    final hasGlobalFacet = !_facetLocalFilter && _serverFacet != null;
-    final showFacetPanel =
-        titleOnlySearch ||
-        pinnedCards.isNotEmpty ||
-        hasAppliedFilter ||
-        hasGlobalFacet ||
-        groupedAll.length > 1;
-    // 這個呼叫有副作用：展開時重算並快取 `_facetData`（收起時直接回舊值）。
-    // 置頂卡片一併進入統計口徑（離線併入索引、聯網與伺服器計數相加）。
+    // 這個呼叫有副作用：面板展開期間（_facetsExpanded=true）重算並快取
+    // `_facetData`；其餘時候回舊值，不掃表。置頂卡片一併進入統計口徑
+    // （離線併入索引、聯網與伺服器計數相加）。
     _facetDataFor(groupedAll, pinned: pinnedCards);
-    if (showFacetPanel) {
-      final groupedShown = _facetLocalFilter
-          ? _filteredSearchResults(groupedAll)
-          : groupedAll;
-      slivers.add(
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
-            child: _buildFacetPanel(
-              visiblePinned.isEmpty
-                  ? groupedShown
-                  : [...visiblePinned, ...groupedShown],
-            ),
-          ),
-        ),
-      );
-    }
 
     final groupedResults = _facetLocalFilter
         ? _filteredSearchResults(groupedAll)
@@ -3877,8 +4276,9 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     // 目标不超过实际组数：捲动放行可能把目标推得比当前结果还多（日志
     // `groups=150/139`），那样泵永远追不平、白刷好几帧。
     // 經目模式與離線同：本地完整集合（最多 200 部），走分帧泵逐批放行，
-    // 一次建 200 張 sticky 卡會讓單幀 build 頂到百毫秒級。
-    final chunked = offlineSearchActive || titleOnlySearch;
+    // 一次建 200 張 sticky 卡會讓單幀 build 頂到百毫秒級。經目瀏覽模式同理，
+    // 首屏上限 browsePageSize，之後靠「顯示更多」每次再加。
+    final chunked = offlineSearchActive || titleOnlySearch || catalogBrowseMode;
     final wanted = chunked ? keywordVisibleGroups : displayResults.length;
     final targetGroups = wanted > displayResults.length
         ? displayResults.length
@@ -3917,11 +4317,13 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     }
     final fresh = <String, WorkStickyHeader>{};
     final groups = <Widget>[];
-    // 佛典模式下置頂的經目卡片同樣按「點擊開卷」渲染（無片段可展開）。
+    // 佛典模式下置頂的經目卡片、經目瀏覽模式的全部卡片都按「點擊開卷」渲染
+    // （無片段可展開）。
     final pinnedKeys = {for (final r in pinnedCards) resultWorkKey(r)};
     for (final result in visibleGroups) {
       final workKey = resultWorkKey(result);
-      final asCatalogCard = titleOnlySearch || pinnedKeys.contains(workKey);
+      final asCatalogCard =
+          titleOnlySearch || catalogBrowseMode || pinnedKeys.contains(workKey);
       final isExpanded = _expandedWorkKey == workKey;
       final expandedJuan = isExpanded ? _expandedJuanKey : null;
       final cached = _keywordGroupCacheByWork[workKey];
@@ -3981,18 +4383,24 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     _keywordGroupCacheByWork = fresh;
     slivers.addAll(groups);
 
-    // 离线／经目模式的"显示更多"按钮（本地完整集合，分帧泵放行）。
+    // 离线／经目／浏览模式的"显示更多"按钮（本地完整集合，分帧泵放行）。
+    // 浏览模式每页 browsePageSize（200），其余沿用 resultSectionPageSize。
     if (chunked &&
-        (hiddenGroups > 0 || keywordVisibleGroups > resultSectionPageSize)) {
+        (hiddenGroups > 0 ||
+            keywordVisibleGroups >
+                (catalogBrowseMode ? browsePageSize : resultSectionPageSize))) {
+      final step = catalogBrowseMode ? browsePageSize : resultSectionPageSize;
       slivers.add(
         SliverToBoxAdapter(
           child: Center(
             child: TextButton(
               onPressed: () => setState(() {
                 if (hiddenGroups > 0) {
-                  keywordVisibleGroups += resultSectionPageSize;
+                  keywordVisibleGroups += step;
                 } else {
-                  keywordVisibleGroups = initialKeywordVisibleGroups;
+                  keywordVisibleGroups = catalogBrowseMode
+                      ? browsePageSize
+                      : initialKeywordVisibleGroups;
                 }
               }),
               child: Text(
