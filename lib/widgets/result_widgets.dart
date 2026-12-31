@@ -509,14 +509,93 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
 
   double get _workHeaderExtent =>
       (widget.result.description.isEmpty ? 60 : _workHeaderDescExtent) *
-      _textScale;
+          _textScale +
+      _titleExtraExtent;
 
   static const double _workHeaderDescExtent = 80;
 
   /// 經級標頭**釘選時**實際佔據的高度（`_WorkStickyHeaderDelegate.minExtent`，
   /// 含字級縮放）。不透明、蓋滿螢幕 0..pin，選中卷之前的摺疊卷列捲進來後
   /// 正好被它遮住。
-  double get _workHeaderPinExtent => 60 * _textScale;
+  double get _workHeaderPinExtent => 60 * _textScale + _titleExtraExtent;
+
+  /// 經名換行時經級標頭要額外預留的高度（`(行數−1)×單行高`）。
+  /// build 時依 `_measureTitle()` 更新；捲動目標計算與 delegate 共用同一
+  /// 個數字，釘頂位置才不會偏。
+  double _titleExtraExtent = 0;
+
+  /// 經名過長換行顯示：量出經級標頭裡標題實際排幾行、單行多高。
+  /// 結果按（標題、可用寬、字級、titleOnly）快取：捲動每幀都會重建標頭，
+  /// 不該每幀重跑 TextPainter layout。
+  ///
+  /// pinned header 的高度是佈局前先定的固定值（`minExtent`／`maxExtent`），
+  /// 標題換行必須先把多出的行高預留進標頭高度，否則第二行會被釘選標頭
+  /// 裁掉（舊版直接 `maxLines: 1` + ellipsis，長經名顯示成「…」）。
+  /// 寬度＝螢幕寬減掉標頭列的固定內縮（外層 40×2、內層 12×2、圖示 24＋
+  /// 間隔 12、經目模式右箭頭 24）。簡繁顯示轉換是字對字映射，行數不變，
+  /// 量原文即可；字級用 `_textScale`（與標頭高度同一個縮放係數）。
+  Object? _titleFitKey;
+  ({int lines, double extra})? _titleFitValue;
+
+  ({int lines, double extra}) _measureTitle() {
+    // 量「顯示轉換後」的文字：渲染端（自定義 `Text`）會再做一次簡繁轉換，
+    // 繁簡字寬不完全相同，量原文可能少算一行。`displayText` 內的
+    // `ScriptDisplayScope.dependOn` 會讓簡繁切換時重建，轉換後的文字也進
+    // 快取 key，設定改變就能重算。
+    final display = displayText(widget.result.title, context);
+    final cacheKey = (
+      display,
+      MediaQuery.sizeOf(context).width,
+      _textScale,
+      widget.titleOnly,
+    );
+    if (_titleFitKey == cacheKey && _titleFitValue != null) {
+      return _titleFitValue!;
+    }
+    final value = _measureTitleUncached(display);
+    _titleFitKey = cacheKey;
+    _titleFitValue = value;
+    return value;
+  }
+
+  ({int lines, double extra}) _measureTitleUncached(String display) {
+    const style = TextStyle(
+      color: Color(0xFF176B67),
+      fontWeight: FontWeight.w700,
+      fontSize: 16,
+    );
+    final scaler = TextScaler.linear(_textScale);
+    final text = TextSpan(text: display, style: style);
+    // 標題 Expanded 可用的寬度：螢幕寬減標頭列的固定內縮（外層 40×2、
+    // 內層 12×2、圖示 24＋間隔 12、經目模式右箭頭 24）。
+    final width =
+        MediaQuery.sizeOf(context).width -
+        80 /* 外層水平內距 */ -
+        24 /* 內層水平內距 */ -
+        36 /* 圖示＋間隔 */ -
+        (widget.titleOnly ? 24 : 0);
+    final single = TextPainter(
+      text: text,
+      textDirection: Directionality.of(context),
+      textScaler: scaler,
+      maxLines: 1,
+    )..layout();
+    final singleHeight = single.height;
+    single.dispose();
+    final wrapped = TextPainter(
+      text: text,
+      textDirection: Directionality.of(context),
+      textScaler: scaler,
+    );
+    wrapped.layout(maxWidth: width > 0 ? width : 1);
+    final lines = wrapped.computeLineMetrics().length;
+    final wrappedHeight = wrapped.height;
+    wrapped.dispose();
+    // 換行預留的高度＝換行後總高減單行高（用實際排版高度，含行距，
+    // 比 `行數×單行高` 準確）。單行時為 0。
+    final extra = lines > 1 ? wrappedHeight - singleHeight : 0.0;
+    return (lines: lines < 1 ? 1 : lines, extra: extra < 0 ? 0 : extra);
+  }
 
   /// 卷級標頭列高度（`_JuanHeaderDelegate`／`_JuanHeaderRow` 共用，含字級
   /// 縮放：行高 40*s + 下邊距 4）。跳轉目標用它乘選中卷前的卷列數，必須
@@ -536,8 +615,9 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
 
   /// 讓選中卷釘在經級標頭正下方所需的捲動位置（**未 clamp**，用目前幾何算）。
   ///
-  /// 經級標頭 pinned 後只佔 `minExtent`（60px）且不透明（`Material(cardColor)`
-  /// 蓋滿 0..60），選中卷之前那幾條 44px 卷列捲進來後落在 0..60 被它蓋住，
+  /// 經級標頭 pinned 後只佔 `minExtent`（60px＋經名換行預留 `_titleExtraExtent`）
+  /// 且不透明（`Material(cardColor)`
+  /// 蓋滿 0..pin），選中卷之前那幾條 44px 卷列捲進來後落在 0..pin 被它蓋住，
   /// **不需要**再往上多推一個標頭高。選中卷標頭的自然群組內頂部＝
   /// `maxExtent + activeIndex*44`，要讓它釘到經級標頭下緣（螢幕 y=60），
   /// 捲動量只需 `groupTop + (maxExtent - minExtent) + activeIndex*44`。
@@ -676,6 +756,11 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
         ? _juanSections()
         : const <_JuanSection>[];
 
+    // 經名換行：先量行數，把多出的行高預留進標頭高度（delegate 與捲動
+    // 目標計算共用）。
+    final titleFit = _measureTitle();
+    _titleExtraExtent = titleFit.extra;
+
     return SliverMainAxisGroup(
       key: _groupKey,
       slivers: [
@@ -687,6 +772,8 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
             description: widget.result.description,
             isExpanded: widget.isExpanded,
             scale: _textScale,
+            titleLines: titleFit.lines,
+            titleExtra: _titleExtraExtent,
             titleOnly: widget.titleOnly,
             onToggle: () {
               // 經目模式：沒有片段可展開，點標題列＝直接開這部經。
@@ -882,6 +969,8 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.description,
     required this.isExpanded,
     required this.scale,
+    required this.titleLines,
+    required this.titleExtra,
     required this.onToggle,
     this.titleOnly = false,
   });
@@ -898,13 +987,20 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
   /// 釘選表頭蓋住下方內容（見 `_WorkStickyHeaderState._textScale`）。
   final double scale;
 
+  /// 經名換行後的行數（≥1）：標題 `maxLines` 用它，長經名完整換行顯示。
+  final int titleLines;
+
+  /// 經名換行預留的額外高度（`(titleLines−1)×單行高`），加進 min/maxExtent，
+  /// 否則第二行會被釘選標頭裁掉（見 `_WorkStickyHeaderState._measureTitle`）。
+  final double titleExtra;
+
   final VoidCallback onToggle;
 
   @override
-  double get minExtent => 60 * scale;
+  double get minExtent => 60 * scale + titleExtra;
 
   @override
-  double get maxExtent => (description.isEmpty ? 60 : 80) * scale;
+  double get maxExtent => (description.isEmpty ? 60 : 80) * scale + titleExtra;
 
   @override
   Widget build(
@@ -953,7 +1049,10 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
                             fontWeight: FontWeight.w700,
                             fontSize: 16,
                           ),
-                          maxLines: 1,
+                          // 經名過長換行完整顯示（高度已由 titleExtra 預留）；
+                          // maxLines 設成量出的行數，簡繁轉換等邊界情況下萬一
+                          // 比預估多一行，才退回 ellipsis 而不是溢出裁切。
+                          maxLines: titleLines,
                           overflow: TextOverflow.ellipsis,
                         ),
                         if (description.isNotEmpty)
@@ -989,7 +1088,9 @@ class _WorkStickyHeaderDelegate extends SliverPersistentHeaderDelegate {
         description != oldDelegate.description ||
         isExpanded != oldDelegate.isExpanded ||
         titleOnly != oldDelegate.titleOnly ||
-        scale != oldDelegate.scale;
+        scale != oldDelegate.scale ||
+        titleLines != oldDelegate.titleLines ||
+        titleExtra != oldDelegate.titleExtra;
   }
 }
 

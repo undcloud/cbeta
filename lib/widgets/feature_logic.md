@@ -37,6 +37,15 @@
   选中卷/命中首列，跳转变相「过顶」；同时 `_revealRawTarget` 的常数与实高
   不符，目标越算越偏。字级 1.0 时新旧数值完全相同（1044/1352 等回归数字不变）。
   delegate 要接 `scale` 参数并加进 `shouldRebuild`，否则字级变了不重排。
+  **经名过长换行完整显示**（2026-12-30 修长经名显示成「…」）：经级标头是固定
+  高度的 pinned `SliverPersistentHeader`，标题原本 `maxLines: 1` + ellipsis。现改成
+  build 时用 `_measureTitle()`（TextPainter，宽度＝萤幕宽减标头列固定内缩）量出经名
+  实际排几行，把多出的行高 `(行数−1)×单行高` 存进 `_titleExtraExtent`，同时加进
+  delegate 的 `minExtent`／`maxExtent`（经级高度基准 60/80 不变）与标题 `maxLines`；
+  `_workHeaderExtent`／`_workHeaderPinExtent` 一并加同一个值，`(maxExtent−minExtent)`
+  与换卷捲动目标不受影响。量得的行数作 `maxLines`，故简繁转换等边界多一行时退回
+  ellipsis 而非溢出裁切。结果按（标题、可用宽、字级、titleOnly）缓存，捲动每帧
+  重建不重量。description 仍单行 ellipsis。
   **換卷／收起當前卷時會自動把卡片釘回視窗頂部**（`_revealTargetFor` 算目標＝群組頂
   ＋（經級標頭 maxExtent−minExtent）＋選中卷前的摺疊卷列數×卷列高，再
   `scrollController.jumpTo`）：展開內容是高矮不一的區塊，換卷時高度驟變但捲動
