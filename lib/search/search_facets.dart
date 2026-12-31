@@ -167,17 +167,19 @@ class FacetSelection {
   static String _sortedJoin(Set<String> values) =>
       (values.toList()..sort()).join(',');
 
-  /// 轉成服務端請求參數。作譯者選的是人名，必須靠 [creatorIdsByName] 換成
-  /// A 編號；一名多編號（同名不同人）全部併入逗號 OR。映射不到的名字跳過
-  /// （寧可少篩一維，也不能把整個查詢變成 0 筆）。
+  /// 轉成服務端請求參數。chip 的 value 已是 A 編號；value 內可用 `|` 代表
+  /// 不可拆的同名異人組合。只在舊資料或經目補不到編號時，才回查名字映射。
   FacetServerFilters serverFilters(Map<String, Set<String>> creatorIdsByName) =>
       FacetServerFilters(
         canons: canons,
         categories: categories,
         dynasties: dynasties,
         creatorIds: {
-          for (final name in creators)
-            ...creatorIdsByName[name] ?? const <String>{},
+          for (final value in creators)
+            if (value.startsWith('A'))
+              ...value.split('|').where((id) => id.startsWith('A'))
+            else
+              ...creatorIdsByName[value] ?? const <String>{},
         },
       );
 
@@ -222,6 +224,7 @@ class FacetMeta {
     required this.dynasty,
     required this.creators,
     this.creatorIdsByName = const {},
+    this.creatorIds = const {},
   });
 
   static const empty = FacetMeta(
@@ -236,8 +239,9 @@ class FacetMeta {
   final String dynasty;
   final List<String> creators;
 
-  /// 作譯者名 → A 編號集合（來自線上 `creators_with_id`；離線經目沒有編號，空表）。
+  /// 作譯者名 → A 編號集合；離線經目按 work 對應，避免同名作者互相混入。
   final Map<String, Set<String>> creatorIdsByName;
+  final Set<String> creatorIds;
 
   bool get isEmpty =>
       canon.isEmpty && category.isEmpty && dynasty.isEmpty && creators.isEmpty;
@@ -298,6 +302,7 @@ class _CatalogFacetIndex {
   List<DynastyEntry>? _dynastySource;
   Map<String, List<String>>? _creatorsByWork;
   Map<String, Set<String>>? _creatorIdsByName;
+  Map<String, Map<String, Set<String>>>? _creatorIdsByWorkAndName;
   Map<String, CreatorEntry>? _creatorsSource;
 
   // ── chip 排序鍵（2026-12-29）：藏經/部類按目錄序、朝代/作譯者按年代 ──
@@ -311,6 +316,13 @@ class _CatalogFacetIndex {
   List<DynastyEntry>? _creatorYearDynastySource;
   Map<String, int>? _eraYearByWork;
   List<DynastyEntry>? _eraYearByWorkSource;
+  Map<String, CreatorEntry>? _creatorChipCreatorsSource;
+  List<DynastyEntry>? _creatorChipDynastySource;
+  Map<String, List<String>>? _creatorIdsByNameSorted;
+  Map<String, String>? _creatorNameById;
+  Map<String, int>? _creatorYearById;
+  Map<String, String>? _creatorDynastyById;
+  Map<String, Set<String>>? _creatorDynastiesById;
 
   /// work → 朝代起始年（公元前負值）。與 buildWorkEraYear 同結果，這裡多一層
   /// 按 `dynasties` 身分的快取，chip 排序與結果排序共用。
@@ -405,6 +417,209 @@ class _CatalogFacetIndex {
     return map;
   }
 
+  void _ensureCreatorChips(
+    Map<String, CreatorEntry> creators,
+    List<DynastyEntry> dynasties,
+  ) {
+    if (identical(creators, _creatorChipCreatorsSource) &&
+        identical(dynasties, _creatorChipDynastySource) &&
+        _creatorIdsByNameSorted != null) {
+      return;
+    }
+
+    final workYearByDynasty = eraYearByWork(dynasties);
+    final dynastyNameByWork = dynastyByWork(dynasties);
+    final idsByName = <String, Set<String>>{};
+    final nameById = <String, String>{};
+    final yearById = <String, int>{};
+    final dynastyById = <String, String>{};
+    final dynastiesById = <String, Set<String>>{};
+
+    for (final entry in creators.values) {
+      if (entry.name.isEmpty || entry.id.isEmpty) continue;
+      idsByName.putIfAbsent(entry.name, () => <String>{}).add(entry.id);
+      nameById.putIfAbsent(entry.id, () => entry.name);
+      final dynastiesForId = <String>{};
+      int? earliestYear;
+      String? earliestDynasty;
+      for (final work in entry.works) {
+        final dynasty = dynastyNameByWork[work.work];
+        if (dynasty != null) {
+          dynastiesForId.add(dynasty);
+          final year = workYearByDynasty[work.work];
+          if (year != null && (earliestYear == null || year < earliestYear)) {
+            earliestYear = year;
+            earliestDynasty = dynasty;
+          }
+        }
+      }
+      if (earliestYear != null) {
+        yearById[entry.id] = earliestYear;
+        dynastyById[entry.id] = earliestDynasty ?? '';
+      }
+      dynastiesById[entry.id] = dynastiesForId;
+    }
+
+    final sorted = <String, List<String>>{};
+    for (final item in idsByName.entries) {
+      final ids = item.value.toList()
+        ..sort((a, b) {
+          final ay = yearById[a] ?? 0x7FFFFFFF;
+          final by = yearById[b] ?? 0x7FFFFFFF;
+          final byYear = ay.compareTo(by);
+          return byYear != 0 ? byYear : a.compareTo(b);
+        });
+      sorted[item.key] = ids;
+    }
+
+    _creatorIdsByNameSorted = sorted;
+    _creatorNameById = nameById;
+    _creatorYearById = yearById;
+    _creatorDynastyById = dynastyById;
+    _creatorDynastiesById = dynastiesById;
+    _creatorChipCreatorsSource = creators;
+    _creatorChipDynastySource = dynasties;
+  }
+
+  Map<String, List<String>> creatorIdsByNameSorted(
+    Map<String, CreatorEntry> creators,
+    List<DynastyEntry> dynasties,
+  ) {
+    _ensureCreatorChips(creators, dynasties);
+    return _creatorIdsByNameSorted ?? const {};
+  }
+
+  Map<String, String> creatorNameById(
+    Map<String, CreatorEntry> creators,
+    List<DynastyEntry> dynasties,
+  ) {
+    _ensureCreatorChips(creators, dynasties);
+    return _creatorNameById ?? const {};
+  }
+
+  Map<String, int> creatorYearById(
+    Map<String, CreatorEntry> creators,
+    List<DynastyEntry> dynasties,
+  ) {
+    _ensureCreatorChips(creators, dynasties);
+    return _creatorYearById ?? const {};
+  }
+
+  Map<String, String> creatorDynastyById(
+    Map<String, CreatorEntry> creators,
+    List<DynastyEntry> dynasties,
+  ) {
+    _ensureCreatorChips(creators, dynasties);
+    return _creatorDynastyById ?? const {};
+  }
+
+  bool creatorNameHasUnknown(
+    String name,
+    Set<String> extraIds,
+    Map<String, CreatorEntry> creators,
+    List<DynastyEntry> dynasties,
+  ) {
+    _ensureCreatorChips(creators, dynasties);
+    final ids = _creatorIdsByNameSorted?[name]?.toSet() ?? <String>{};
+    ids.addAll(extraIds);
+    if (ids.isEmpty) return false;
+    for (final id in ids) {
+      final dynastiesForId = _creatorDynastiesById?[id];
+      if (dynastiesForId == null || dynastiesForId.isEmpty) return true;
+      CreatorEntry? entry;
+      for (final candidate in creators.values) {
+        if (candidate.id == id) {
+          entry = candidate;
+          break;
+        }
+      }
+      if (entry != null &&
+          entry.works.any(
+            (work) => dynastyByWork(dynasties)[work.work] == null,
+          )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// IDs are work-scoped offline and include catalog/server IDs for online facets.
+  List<String> creatorChipValues(String name, Set<String> suppliedIds) {
+    final cache = CatalogCache.instance;
+    final creators = cache.creators;
+    final dynasties = cache.dynasties;
+    _ensureCreatorChips(creators, dynasties);
+    final ids = Set<String>.of(suppliedIds);
+    if (ids.isEmpty) return [name];
+    if (ids.length == 1) return [ids.single];
+
+    final sorted = ids.toList()
+      ..sort((a, b) {
+        final ay = _creatorYearById?[a] ?? 0x7FFFFFFF;
+        final by = _creatorYearById?[b] ?? 0x7FFFFFFF;
+        final byYear = ay.compareTo(by);
+        return byYear != 0 ? byYear : a.compareTo(b);
+      });
+
+    if (creatorNameHasUnknown(name, suppliedIds, creators, dynasties)) {
+      return [sorted.join('|')];
+    }
+
+    final sets = <Set<String>>[
+      for (final id in sorted) _creatorDynastiesById?[id] ?? const <String>{},
+    ];
+    var overlap = false;
+    for (var i = 0; i < sets.length && !overlap; i++) {
+      for (var j = i + 1; j < sets.length; j++) {
+        if (sets[i].intersection(sets[j]).isNotEmpty) {
+          overlap = true;
+          break;
+        }
+      }
+    }
+    if (!overlap) return sorted;
+
+    return sorted;
+  }
+
+  String creatorChipLabel(String name, String value) {
+    final cache = CatalogCache.instance;
+    final creators = cache.creators;
+    final dynasties = cache.dynasties;
+    _ensureCreatorChips(creators, dynasties);
+    final ids = value.split('|');
+    if (ids.length > 1 || !value.startsWith('A')) return '$name[不詳]';
+
+    final catalogIds = _creatorIdsByNameSorted?[name] ?? const <String>[];
+    if (catalogIds.length > 1 &&
+        creatorNameHasUnknown(name, {}, creators, dynasties)) {
+      return '$name[不詳]';
+    }
+
+    final sets = <Set<String>>[
+      for (final id in catalogIds)
+        _creatorDynastiesById?[id] ?? const <String>{},
+    ];
+    var overlap = false;
+    for (var i = 0; i < sets.length && !overlap; i++) {
+      for (var j = i + 1; j < sets.length; j++) {
+        if (sets[i].intersection(sets[j]).isNotEmpty) {
+          overlap = true;
+          break;
+        }
+      }
+    }
+    if (!overlap) {
+      final dynasty = _creatorDynastyById?[value];
+      return dynasty == null || dynasty.isEmpty
+          ? '$name[不詳]'
+          : '$name[$dynasty]';
+    }
+
+    final index = catalogIds.indexOf(value);
+    return index < 0 ? '$name[不詳]' : '$name[${_chineseOrdinal(index + 1)}]';
+  }
+
   void _ensureDynasties(List<DynastyEntry> source) {
     if (_dynastyByWork != null && identical(source, _dynastySource)) return;
     final byWork = <String, String>{};
@@ -439,6 +654,7 @@ class _CatalogFacetIndex {
     // 編號而靜默跳過該維度。`CreatorEntry.id` 就是 CBETA 的 creator 編號，與
     // 伺服端同源；一名對多編號（同名不同人／別名條目）全收，套用時逗號 OR。
     final idsByName = <String, Set<String>>{};
+    final idsByWorkAndName = <String, Map<String, Set<String>>>{};
     for (final entry in source.values) {
       if (entry.name.isNotEmpty && entry.id.isNotEmpty) {
         idsByName.putIfAbsent(entry.name, () => <String>{}).add(entry.id);
@@ -447,10 +663,17 @@ class _CatalogFacetIndex {
         final names = byWork.putIfAbsent(work.work, () => <String>[]);
         // 同名出現在多個 CreatorEntry（別名條目）時只記一次，避免計數膨脹。
         if (!names.contains(entry.name)) names.add(entry.name);
+        if (entry.name.isNotEmpty && entry.id.isNotEmpty) {
+          idsByWorkAndName
+              .putIfAbsent(work.work, () => <String, Set<String>>{})
+              .putIfAbsent(entry.name, () => <String>{})
+              .add(entry.id);
+        }
       }
     }
     _creatorsByWork = byWork;
     _creatorIdsByName = idsByName;
+    _creatorIdsByWorkAndName = idsByWorkAndName;
     _creatorsSource = source;
     return byWork;
   }
@@ -460,9 +683,55 @@ class _CatalogFacetIndex {
     creatorsByWork(source); // 確保已建（同一個 identity 判斷）
     return _creatorIdsByName ?? const {};
   }
+
+  /// work → 作者名 → A 編號；離線拆同名作者時必須保留作品層級的身份。
+  Map<String, Map<String, Set<String>>> creatorIdsByWorkAndName(
+    Map<String, CreatorEntry> source,
+  ) {
+    creatorsByWork(source);
+    return _creatorIdsByWorkAndName ?? const {};
+  }
 }
 
 _CatalogFacetIndex _catalogIndex = _CatalogFacetIndex();
+
+/// 統一產生作譯者 chip label。所有入口（本地統計、線上 facet、合併、摘要）
+/// 都透過這個函數，避免同 value 在不同出口拿到不同顯示名。
+String creatorChipLabel(String name, String value) =>
+    _catalogIndex.creatorChipLabel(name, value);
+
+String _chineseOrdinal(int value) {
+  const digits = <String>['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+  if (value < 10) return digits[value];
+  if (value == 10) return '十';
+  if (value < 20) return '十${digits[value % 10]}';
+  if (value < 100) {
+    final remainder = value % 10;
+    return '${digits[value ~/ 10]}十${remainder == 0 ? '' : digits[remainder]}';
+  }
+  return '$value';
+}
+
+/// 只有 value 沒有名字時，由經目正表反查規範名；查不到則保留原回退 label。
+String creatorChipLabelForValue(String value, String fallbackLabel) {
+  final cache = CatalogCache.instance;
+  final nameById = _catalogIndex.creatorNameById(
+    cache.creators,
+    cache.dynasties,
+  );
+  final ids = value.split('|');
+  final names = {
+    for (final id in ids)
+      if (nameById[id] != null) nameById[id]!,
+  };
+  if (names.length == 1) {
+    return creatorChipLabel(names.single, value);
+  }
+  final name = !value.startsWith('A') && value.isNotEmpty
+      ? value
+      : fallbackLabel;
+  return '$name[不詳]';
+}
 
 /// 結果物件 → 經目派生 metadata 的記憶化。
 ///
@@ -484,12 +753,35 @@ FacetMeta facetMetaOf(ScriptureSearchResult result, {bool useCatalog = true}) {
       result.category.isNotEmpty ||
       result.dynasty.isNotEmpty ||
       result.creators.isNotEmpty) {
+    final creatorNames = splitCreatorNames(result.creators);
+    final creatorIdsByName = parseCreatorsWithId(result.creatorsWithId);
+    if (useCatalog) {
+      final cache = CatalogCache.instance;
+      final catalogIdsByName = cache.creators.isEmpty
+          ? const <String, Set<String>>{}
+          : result.workId.isNotEmpty
+          ? _catalogIndex.creatorIdsByWorkAndName(
+                  cache.creators,
+                )[result.workId] ??
+                const <String, Set<String>>{}
+          : _catalogIndex.creatorIdsByName(cache.creators);
+      for (final name in creatorNames) {
+        creatorIdsByName.putIfAbsent(name, () => <String>{});
+        if (creatorIdsByName[name]!.isEmpty && catalogIdsByName[name] != null) {
+          creatorIdsByName[name]!.addAll(catalogIdsByName[name]!);
+        }
+      }
+    }
+    final creatorIds = <String>{
+      for (final ids in creatorIdsByName.values) ...ids,
+    };
     return FacetMeta(
       canon: result.canon,
       category: result.category,
       dynasty: result.dynasty,
-      creators: splitCreatorNames(result.creators),
-      creatorIdsByName: parseCreatorsWithId(result.creatorsWithId),
+      creators: creatorNames,
+      creatorIdsByName: creatorIdsByName,
+      creatorIds: creatorIds,
     );
   }
   if (!useCatalog) return FacetMeta.empty;
@@ -510,21 +802,25 @@ FacetMeta facetMetaOf(ScriptureSearchResult result, {bool useCatalog = true}) {
   if (entry == null && dynasty.isEmpty && creatorNames.isEmpty) {
     return FacetMeta.empty;
   }
-  // 經目派生的作者編號：與 creatorsByWork 同一趟建好的 name→A 編號表，
-  // 只取本部經作者名對應的部分（同名多編號全收，联网套用時逗號 OR）。
-  final allIds = creatorsMap.isEmpty
+  // 經目派生的作者編號必須按 work 查，不能用全域 name→ID 表，否則同名異人
+  // 會被錯誤地同時掛到每一部作品上。
+  final idsByNameForWork = creatorsMap.isEmpty
       ? const <String, Set<String>>{}
-      : _catalogIndex.creatorIdsByName(creatorsMap);
+      : _catalogIndex.creatorIdsByWorkAndName(creatorsMap)[work] ??
+            const <String, Set<String>>{};
+  final creatorIdsByName = {
+    for (final name in creatorNames)
+      if (idsByNameForWork[name]?.isNotEmpty ?? false)
+        name: idsByNameForWork[name]!,
+  };
   final meta = FacetMeta(
     // 經目沒有獨立的藏別欄位；CBETA 的 work 編號前綴就是藏別代碼。
     canon: _canonCodeOfWork(work),
     category: _cleanCategoryName(entry?.category ?? ''),
     dynasty: dynasty,
     creators: creatorNames,
-    creatorIdsByName: {
-      for (final name in creatorNames)
-        if (allIds[name] != null) name: allIds[name]!,
-    },
+    creatorIdsByName: creatorIdsByName,
+    creatorIds: {for (final ids in creatorIdsByName.values) ...ids},
   );
   _catalogMetaCache[result] = meta;
   return meta;
@@ -612,19 +908,58 @@ FacetData? buildFacetDataFromServer(Map<String, dynamic>? facetRaw) {
   );
 }
 
-/// 同名 creator 條目合併：docs 求和，按固定序（推定年代）重排。
+/// 同名異人拆分：先按 creator_id 計數，再依經目正表決定拆 chip 或合併。
 List<FacetOption> _creatorsFromServer(Object? raw, FacetOrderKeys keys) {
   if (raw is! List) return const [];
-  final counts = <String, int>{};
+  final idCounts = <String, int>{};
+  final nameById = <String, String>{};
+  final idsByName = <String, Set<String>>{};
   for (final entry in raw) {
     if (entry is! Map<String, dynamic>) continue;
     final name = '${entry['creator_name'] ?? ''}';
-    if (name.isEmpty) continue;
-    counts[name] =
-        (counts[name] ?? 0) + ((entry['docs'] as num?)?.toInt() ?? 0);
+    final id = '${entry['creator_id'] ?? ''}';
+    if (name.isEmpty || id.isEmpty) continue;
+    idCounts[id] =
+        (idCounts[id] ?? 0) + ((entry['docs'] as num?)?.toInt() ?? 0);
+    nameById.putIfAbsent(id, () => name);
+    idsByName.putIfAbsent(name, () => <String>{}).add(id);
+  }
+  if (idCounts.isEmpty) return const [];
+
+  final cache = CatalogCache.instance;
+  final catalogIdsByName = _catalogIndex.creatorIdsByNameSorted(
+    cache.creators,
+    cache.dynasties,
+  );
+  final counts = <String, int>{};
+  for (final nameEntry in idsByName.entries) {
+    final name = nameEntry.key;
+    final serverIds = nameEntry.value;
+    final catalogIds = catalogIdsByName[name]?.toSet() ?? <String>{};
+    if (catalogIds.isEmpty) {
+      counts[name] = serverIds.fold(0, (sum, id) => sum + (idCounts[id] ?? 0));
+      continue;
+    }
+
+    final knownIds = {...catalogIds, ...serverIds};
+    for (final value in _catalogIndex.creatorChipValues(name, knownIds)) {
+      if (value.contains('|')) {
+        counts[value] = value
+            .split('|')
+            .fold(0, (sum, id) => sum + (idCounts[id] ?? 0));
+      } else {
+        counts[value] = (counts[value] ?? 0) + (idCounts[value] ?? 0);
+      }
+    }
   }
   final options = [
-    for (final e in counts.entries) FacetOption(e.key, e.key, e.value),
+    for (final e in counts.entries)
+      if (e.value > 0)
+        FacetOption(
+          e.key,
+          creatorChipLabelForValue(e.key, nameById[e.key] ?? e.key),
+          e.value,
+        ),
   ];
   options.sort(
     (left, right) => compareFacetOptions(keys, FacetGroup.creator, left, right),
@@ -658,9 +993,9 @@ List<FacetOption> _fromServer(
     if (entry is! Map<String, dynamic>) continue;
     final key = value(entry);
     if (key.isEmpty) continue;
-    options.add(
-      FacetOption(key, label(entry), (entry['docs'] as num?)?.toInt() ?? 0),
-    );
+    final count = (entry['docs'] as num?)?.toInt() ?? 0;
+    if (count <= 0) continue;
+    options.add(FacetOption(key, label(entry), count));
   }
   options.sort((left, right) => compareFacetOptions(keys, group, left, right));
   return options;
@@ -689,9 +1024,11 @@ FacetData buildFacetData(
       dynastyCounts[meta.dynasty] = (dynastyCounts[meta.dynasty] ?? 0) + 1;
     }
     for (final creator in meta.creators) {
-      creatorCounts[creator] = (creatorCounts[creator] ?? 0) + 1;
-      final ids = meta.creatorIdsByName[creator];
-      if (ids != null) {
+      final ids = meta.creatorIdsByName[creator] ?? const <String>{};
+      for (final value in _catalogIndex.creatorChipValues(creator, ids)) {
+        creatorCounts[value] = (creatorCounts[value] ?? 0) + 1;
+      }
+      if (ids.isNotEmpty) {
         creatorIds.putIfAbsent(creator, () => <String>{}).addAll(ids);
       }
     }
@@ -700,7 +1037,7 @@ FacetData buildFacetData(
     canons: _sortedOptions(canonCounts, canonDisplayName, FacetGroup.canon),
     categories: _sortedOptions(categoryCounts, null, FacetGroup.category),
     dynasties: _sortedOptions(dynastyCounts, null, FacetGroup.dynasty),
-    creators: _sortedOptions(creatorCounts, null, FacetGroup.creator),
+    creators: _sortedCreatorOptions(creatorCounts),
     creatorIdsByName: creatorIds,
   );
 });
@@ -729,7 +1066,16 @@ FacetData mergeFacetCounts(FacetData base, FacetData extra) {
     }
     final options = [
       for (final entry in counts.entries)
-        FacetOption(entry.key, labels[entry.key] ?? entry.key, entry.value),
+        FacetOption(
+          entry.key,
+          group == FacetGroup.creator
+              ? creatorChipLabelForValue(
+                  entry.key,
+                  labels[entry.key] ?? entry.key,
+                )
+              : labels[entry.key] ?? entry.key,
+          entry.value,
+        ),
     ];
     options.sort(
       (left, right) => compareFacetOptions(keys, group, left, right),
@@ -777,6 +1123,23 @@ List<FacetOption> _sortedOptions(
   return options;
 }
 
+List<FacetOption> _sortedCreatorOptions(Map<String, int> counts) {
+  if (counts.isEmpty) return const [];
+  final keys = currentFacetOrderKeys();
+  final options = <FacetOption>[
+    for (final entry in counts.entries)
+      FacetOption(
+        entry.key,
+        creatorChipLabelForValue(entry.key, entry.key),
+        entry.value,
+      ),
+  ];
+  options.sort(
+    (left, right) => compareFacetOptions(keys, FacetGroup.creator, left, right),
+  );
+  return options;
+}
+
 /// 離線聯動剪枝的倒排索引：組 → 值 → 命中下標清單（按 results 順序追加）。
 ///
 /// 建一次 O(n)，由 home_page 按 results 身分快取；點選後重算候選只要走
@@ -816,9 +1179,11 @@ FacetIndex buildFacetIndex(List<ScriptureSearchResult> results) =>
               .add(i);
         }
         for (final creator in meta.creators) {
-          postings[FacetGroup.creator]!.putIfAbsent(creator, () => []).add(i);
-          final ids = meta.creatorIdsByName[creator];
-          if (ids != null) {
+          final ids = meta.creatorIdsByName[creator] ?? const <String>{};
+          for (final value in _catalogIndex.creatorChipValues(creator, ids)) {
+            postings[FacetGroup.creator]!.putIfAbsent(value, () => []).add(i);
+          }
+          if (ids.isNotEmpty) {
             creatorIds.putIfAbsent(creator, () => <String>{}).addAll(ids);
           }
         }
@@ -887,7 +1252,11 @@ FacetContextResult computeFacetDataContext(
 }
 
 String _facetValueLabel(FacetGroup group, String value) =>
-    group == FacetGroup.canon ? canonDisplayName(value) : value;
+    group == FacetGroup.canon
+    ? canonDisplayName(value)
+    : group == FacetGroup.creator
+    ? creatorChipLabelForValue(value, value)
+    : value;
 
 /// 除 [exclude] 外各組已選條件的下標交集（組內併集＝OR、組間交集＝AND）；
 /// 沒有任何限制時回 null（＝全集，呼叫端省掉逐個判定的開銷）。
@@ -946,9 +1315,22 @@ bool _matches(FacetMeta meta, FacetSelection selection) {
       !selection.dynasties.contains(meta.dynasty)) {
     return false;
   }
-  if (selection.creators.isNotEmpty &&
-      !meta.creators.any(selection.creators.contains)) {
-    return false;
+  if (selection.creators.isNotEmpty) {
+    var matched = false;
+    for (final value in selection.creators) {
+      if (value.startsWith('A')) {
+        for (final id in value.split('|')) {
+          if (meta.creatorIds.contains(id)) {
+            matched = true;
+            break;
+          }
+        }
+      } else if (meta.creators.contains(value)) {
+        matched = true;
+      }
+      if (matched) break;
+    }
+    if (!matched) return false;
   }
   return true;
 }
@@ -966,19 +1348,33 @@ class FacetOrderKeys {
     this.categoryRank = const {},
     this.dynastyYear = const {},
     this.creatorYear = const {},
+    this.creatorYearById = const {},
   });
 
   final Map<String, int> canonRank;
   final Map<String, int> categoryRank;
   final Map<String, int> dynastyYear;
   final Map<String, int> creatorYear;
+  final Map<String, int> creatorYearById;
+
+  int _creatorValueRank(String value) {
+    if (value.startsWith('A')) {
+      var best = 0x7FFFFFFF;
+      for (final id in value.split('|')) {
+        final rank = creatorYearById[id];
+        if (rank != null && rank < best) best = rank;
+      }
+      if (best != 0x7FFFFFFF) return best;
+    }
+    return creatorYear[value] ?? 0x7FFFFFFF;
+  }
 
   /// 該組值的排序鍵（越小越前）；查不到給一个大數墊底。
   int rank(FacetGroup group, String value) => switch (group) {
     FacetGroup.canon => canonRank[value] ?? 0x7FFFFFFF,
     FacetGroup.category => categoryRank[value] ?? 0x7FFFFFFF,
     FacetGroup.dynasty => dynastyYear[value] ?? 0x7FFFFFFF,
-    FacetGroup.creator => creatorYear[value] ?? 0x7FFFFFFF,
+    FacetGroup.creator => _creatorValueRank(value),
   };
 }
 
@@ -994,6 +1390,7 @@ FacetOrderKeys currentFacetOrderKeys() {
     categoryRank: _catalogIndex.categoryRank(cache.cbetaTree),
     dynastyYear: _catalogIndex.dynastyYear(dynasties),
     creatorYear: _catalogIndex.creatorYear(cache.creators, dynasties),
+    creatorYearById: _catalogIndex.creatorYearById(cache.creators, dynasties),
   );
 }
 

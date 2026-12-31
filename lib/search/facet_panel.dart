@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart' hide Text;
+import 'conversion.dart';
 import '../widgets/display_text.dart';
 import 'search_facets.dart';
 
@@ -15,6 +16,9 @@ class SearchFacetPanel extends StatelessWidget {
     required this.data,
     required this.selection,
     required this.groupShownCounts,
+    this.creatorSearchController,
+    this.creatorSearchQuery = '',
+    this.onCreatorSearchChanged,
     required this.matchedCount,
     this.busy = false,
     this.deferApply = false,
@@ -23,7 +27,9 @@ class SearchFacetPanel extends StatelessWidget {
     this.canClear = false,
     this.titleOnly = false,
     this.titleOnlyCount = 0,
-    this.onToggleTitleOnly,
+    this.bodyOnlyCount = 0,
+    this.onSelectTitleOnly,
+    this.onSelectBodyOnly,
     this.sort = ResultSort.none,
     this.eraSortEnabled = true,
     this.hitsSortEnabled = true,
@@ -40,6 +46,10 @@ class SearchFacetPanel extends StatelessWidget {
   final bool expanded;
   final FacetData data;
   final FacetSelection selection;
+
+  final TextEditingController? creatorSearchController;
+  final String creatorSearchQuery;
+  final ValueChanged<String>? onCreatorSearchChanged;
 
   /// 每組目前顯示幾個值（缺省＝[groupPreviewCount]）。
   final Map<FacetGroup, int> groupShownCounts;
@@ -67,12 +77,12 @@ class SearchFacetPanel extends StatelessWidget {
   /// 「清除篩選」按鈕是否可用（有暫存或已套用的選取）。
   final bool canClear;
 
-  /// 「僅匹配經目標題」開關狀態與當前經目命中數；`onToggleTitleOnly` 為 null
-  /// 時不顯示該 chip。開關是一枚與其他篩選值同風格的 chip（複用 `_FacetChip`），
-  /// 但語義是**模式切換**不是篩選值：不進 `FacetSelection`、不參與聯動剪枝。
+  /// 兩種互斥搜尋模式及各自命中數；模式 chip 不進 `FacetSelection`。
   final bool titleOnly;
   final int titleOnlyCount;
-  final VoidCallback? onToggleTitleOnly;
+  final int bodyOnlyCount;
+  final VoidCallback? onSelectTitleOnly;
+  final VoidCallback? onSelectBodyOnly;
 
   /// 當前排序（單選）與四枚排序 chip 的回調。`onSelectSort` 為 null 時不顯示
   /// 排序子區域。兩個維度各自有開關：
@@ -138,7 +148,7 @@ class SearchFacetPanel extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (onToggleTitleOnly != null)
+              if (onSelectTitleOnly != null && onSelectBodyOnly != null)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 4),
                   child: Wrap(
@@ -149,7 +159,14 @@ class SearchFacetPanel extends StatelessWidget {
                         label: '僅匹配經目標題',
                         count: titleOnlyCount,
                         selected: titleOnly,
-                        onTap: onToggleTitleOnly!,
+                        onTap: onSelectTitleOnly!,
+                      ),
+                      _FacetChip(
+                        label: '僅匹配正文',
+                        count: bodyOnlyCount,
+                        selected: !titleOnly,
+                        showCount: !titleOnly,
+                        onTap: onSelectBodyOnly!,
                       ),
                     ],
                   ),
@@ -261,11 +278,100 @@ class SearchFacetPanel extends StatelessWidget {
   };
 
   List<Widget> _buildGroup(BuildContext context, FacetGroup group) {
-    final options = data.optionsOf(group);
-    if (options.isEmpty) return const [];
+    final allOptions = data.optionsOf(group);
+    final isCreator = group == FacetGroup.creator;
+    final query = isCreator ? creatorSearchQuery.trim() : '';
+    final options = query.isEmpty
+        ? allOptions
+        : allOptions
+              .where((option) => _creatorNameMatches(option.label, query))
+              .toList();
+    if (allOptions.isEmpty && (!isCreator || creatorSearchController == null)) {
+      return const [];
+    }
     final theme = Theme.of(context);
     final selected = selection.valuesOf(group);
     final shownCount = groupShownCounts[group] ?? groupPreviewCount;
+    final header = Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 4),
+      child: isCreator && creatorSearchController != null
+          ? Row(
+              children: [
+                Text(
+                  _groupLabels[group]!,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: const Color(0xFF687671),
+                  ),
+                ),
+                const Spacer(),
+                SizedBox(
+                  width: 168,
+                  height: 36,
+                  child: TextField(
+                    controller: creatorSearchController,
+                    onChanged: onCreatorSearchChanged,
+                    style: theme.textTheme.bodySmall,
+                    decoration: InputDecoration(
+                      hintText: '搜索名字',
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 8,
+                      ),
+                      prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                      prefixIconConstraints: const BoxConstraints(
+                        minWidth: 30,
+                        minHeight: 30,
+                      ),
+                      suffixIcon: query.isEmpty
+                          ? null
+                          : IconButton(
+                              tooltip: '清除',
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints.tightFor(
+                                width: 28,
+                                height: 28,
+                              ),
+                              icon: const Icon(Icons.close_rounded, size: 16),
+                              onPressed: () {
+                                creatorSearchController!.clear();
+                                onCreatorSearchChanged?.call('');
+                              },
+                            ),
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          : Text(
+              _groupLabels[group]!,
+              style: theme.textTheme.labelLarge?.copyWith(
+                color: const Color(0xFF687671),
+              ),
+            ),
+    );
+    if (options.isEmpty) {
+      return [
+        header,
+        if (query.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              '沒有符合的作譯者',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: const Color(0xFF687671),
+              ),
+            ),
+          ),
+      ];
+    }
     // 已選值一定進可見清單（聯動剪枝後它們計數 0、排在末尾，若被「更多」
     // 藏起來，使用者會看不到自己剛選了什麼、也無法再點一下取消）。
     final preview = options.take(shownCount).toList();
@@ -281,15 +387,7 @@ class SearchFacetPanel extends StatelessWidget {
     final hidden = options.length - shown.length;
     final collapsed = shownCount > groupPreviewCount;
     return [
-      Padding(
-        padding: const EdgeInsets.only(top: 8, bottom: 4),
-        child: Text(
-          _groupLabels[group]!,
-          style: theme.textTheme.labelLarge?.copyWith(
-            color: const Color(0xFF687671),
-          ),
-        ),
-      ),
+      header,
       Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -386,6 +484,23 @@ class _HeaderTile extends StatelessWidget {
       ),
     );
   }
+}
+
+bool _creatorNameMatches(String label, String query) {
+  final name = label.split('[').first.trim().toLowerCase();
+  final rawQuery = query.trim().toLowerCase();
+  if (name.contains(rawQuery)) return true;
+  final simplifiedName = SimplifiedTraditionalConverter.toSimplified(
+    name,
+  ).toLowerCase();
+  final simplifiedQuery = SimplifiedTraditionalConverter.toSimplified(
+    rawQuery,
+  ).toLowerCase();
+  final traditionalQuery = SimplifiedTraditionalConverter.toTraditionalDisplay(
+    rawQuery,
+  ).toLowerCase();
+  return simplifiedName.contains(simplifiedQuery) ||
+      name.contains(traditionalQuery);
 }
 
 class _Badge extends StatelessWidget {
@@ -490,7 +605,7 @@ class _FacetChip extends StatelessWidget {
                 ),
               ),
               if (showCount) ...[
-                const SizedBox(width: 4),
+                const SizedBox(width: 6),
                 Text(
                   '($count)',
                   style: theme.textTheme.labelSmall?.copyWith(
