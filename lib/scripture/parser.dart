@@ -442,14 +442,27 @@ List<ScriptureLine> _parseScriptureHtmlImpl(String source) {
       flushLine();
       return;
     }
-    final isBlock = node is html_dom.Element && node.localName == 'p';
-    final isVolumeTitle = isBlock && node.classes.contains('juan');
-    final isByline = isBlock && node.classes.contains('byline');
+    final isParagraph = node is html_dom.Element && node.localName == 'p';
+    final isListItem = node is html_dom.Element && node.localName == 'li';
+    final isBlock = isParagraph || isListItem;
+    final isVolumeTitle = isParagraph && node.classes.contains('juan');
+    final isByline = isParagraph && node.classes.contains('byline');
     final isStyledLine = isVolumeTitle || isByline;
     final isHeading =
-        isBlock &&
+        isParagraph &&
         (node.classes.contains('head') ||
             node.attributes.containsKey('data-head-level'));
+    if (isListItem &&
+        (linehead != null ||
+            text.isNotEmpty ||
+            images.isNotEmpty ||
+            tableRows.isNotEmpty)) {
+      // A nested list can start before its parent <li> closes.
+      if (text.isNotEmpty && !text.toString().endsWith('\n')) {
+        appendText('\n');
+      }
+      flushLine();
+    }
     if ((isHeading || isStyledLine) && text.isNotEmpty) flushLine();
     if (isVolumeTitle) {
       lineRole = ScriptureLineRole.volumeTitle;
@@ -473,7 +486,7 @@ List<ScriptureLine> _parseScriptureHtmlImpl(String source) {
     }
     if (isBlock &&
         (text.isNotEmpty || images.isNotEmpty || tableRows.isNotEmpty)) {
-      paragraphEnd = hasFollowingParagraph(node);
+      paragraphEnd = isParagraph && hasFollowingParagraph(node);
       flushLine();
     }
     if (isHeading || isStyledLine) flushLine();
