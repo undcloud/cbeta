@@ -82,6 +82,12 @@
     所以同步跳不會闪；`didUpdateWidget` 在 `!old.isExpanded && isExpanded` 時再
     post-frame `_finishPendingReveal` 補滑一次（卷清單本次才建立／摘要未落地時
     可能被 clamp）。
+  - **收起釘頂只認「自己點的收起」**（2026-12-31 修「點下部經被拽回上一部經置頂」）：
+    同一時刻只有一部展開，A 展開時點 B 的標頭，父層把 A 一起收起；舊版 A 的
+    `workCollapsed` 兜底無條件 post-frame `_revealActiveJuan()`，把畫面從剛跳到的 B
+    拽回 A 的群組頂。現在 `onToggle` 收起分支登記 `_collapseByToggle`，
+    `didUpdateWidget` 只在 selfCollapse 時釘回群組頂；被動收起（展開別部經／模式切換／
+    清空搜尋）改為清掉 `_pendingReveal`，不搶捲動也不留補滑。
   - 回歸測試：`test/sticky_header_geometry_test.dart`
     「switching juan reveals the work card top」（卷2 第一幀到 1044；**第一筆命中要落在
     卷級標頭下緣之後**——舊的 1104 目標會把命中藏進釘選標頭，這條 `≥標頭+40` 斷言直接 fail）、

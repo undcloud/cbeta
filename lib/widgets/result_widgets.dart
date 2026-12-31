@@ -449,6 +449,11 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
   /// 用戶已自己滑走（位置 ≠ 這個值），就放棄補滑，不把視窗強拉回去。
   double _pendingRevealAt = double.nan;
 
+  /// 本次收起是不是用戶點**自己的**經級標頭觸發（`onToggle` 收起分支登記）。
+  /// 父層因展開另一部經而收起本部時不算：那種被動收起若照常釘回本部群組頂，
+  /// 會把剛點的下部經的畫面拽回上一部經的置頂位置（用戶回報）。
+  bool _collapseByToggle = false;
+
   @override
   bool get wantKeepAlive => widget.isExpanded;
 
@@ -468,11 +473,22 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
     }
     // 經級收起時把卡片釘回視窗頂部（換卷的捲動由 `onTap` 同步處理，見
     // `handleJuanTap`）。默認展開（oldWidget.isExpanded=false）不搶捲動。
+    // 只認「用戶點自己的標頭收起」：展開另一部經時父層會把本部一起收起
+    // （同一時刻只有一部展開），被動收起照常釘回本部群組頂的話，會把畫面
+    // 從剛點的那部經拽回上一部經的置頂位置。
     final workCollapsed = oldWidget.isExpanded && !widget.isExpanded;
     if (workCollapsed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _revealActiveJuan();
-      });
+      final selfCollapse = _collapseByToggle;
+      _collapseByToggle = false;
+      if (selfCollapse) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _revealActiveJuan();
+        });
+      } else {
+        // 被動收起（另一部經展開／模式切換）：舊 pending 直接作廢，
+        // 不讓後續重建的 `_finishPendingReveal` 補滑回本部。
+        _pendingReveal = false;
+      }
     }
     // 展開時卷清單是本次才建立（`_childrenBuilt`）：`onToggle` 同步跳時目標
     // 幾何可能還不含新卷列，或摘要尚未落地被 clamp。重建後 post-frame 再算
@@ -782,6 +798,9 @@ class _WorkStickyHeaderState extends State<WorkStickyHeader>
                 return;
               }
               final newExpanded = !widget.isExpanded;
+              // 收起要區分「用戶點自己的標頭」與「父層因展開別部經而收起本部」：
+              // 只有前者該把卡片釘回群組頂（見 didUpdateWidget 的 workCollapsed）。
+              if (!newExpanded) _collapseByToggle = true;
               // 點經名：展開要把這部經釘到視窗頂端（同卷列的 `_handleJuanTap`：
               // 先同步跳、再改狀態，避免 post-frame 先畫一幀跳下去的其他內容）。
               // 舊版「展開不搶捲動」→ 點畫面上的經名時若它不在頂部，展開後
