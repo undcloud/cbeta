@@ -11,6 +11,7 @@ import '../dictionary/fodict_download_manager.dart';
 import '../dictionary/fodict_service.dart';
 import '../mirror/mirror_importer.dart';
 import '../mirror/mirror_models.dart';
+import '../scripture/cache.dart';
 import '../scripture/models.dart';
 import '../search/candidates.dart';
 import '../search/conversion.dart';
@@ -22,6 +23,7 @@ import '../download/catalog_cache.dart';
 import '../download/download_manager.dart';
 import '../download/download_models.dart';
 import '../download/update_manager.dart';
+import '../download/work_archive.dart';
 import '../settings/display_settings.dart';
 import '../work_picker/work_picker_state.dart';
 import '../dictionary/dictionary_sticky_headers.dart';
@@ -946,7 +948,26 @@ class _WorkPickerPageState extends State<WorkPickerPage>
       await CatalogCache.instance.load();
       final cache = CatalogCache.instance;
       final allWorksEntry = cache.lookupWork(work);
-      final juanStrings = allWorksEntry?.juans ?? const <String>[];
+      // 經目標題的 (N卷) 只是卷數、推定為 1..N；但部分作品（國圖善本
+      // D8680「存卷七」等）沿用原書真實卷次，卷 1 根本不存在。先取真實
+      // 卷號：本機已下載的以磁碟上的卷號為準，未下載且聯網時改查經目 TOC，
+      // 都拿不到才退回經目推定值。否則點開會拿卷 1 打 `/stable/juans`
+      // 回空、顯示「CBETA 未回傳經卷內容」。
+      final resolved = await _resolveRealJuans(work, allWorksEntry);
+      if (resolved.unlisted) {
+        // 伺服器明確回覆未收錄（TOC `num_found=0`）且本機沒有卷：推定卷號
+        // 打 API 必然回空，直接提示收錄狀態，不讓使用者把資料缺口誤當成
+        // 網路問題或 App 故障。
+        if (!mounted) return;
+        setState(() {
+          loading = false;
+          error =
+              'CBETA 線上資料庫尚未收錄《$work》，無法線上載入經文；'
+              '等待官方補齊資料或向開發者反饋情況。';
+        });
+        return;
+      }
+      final juanStrings = resolved.juans;
       final availableJuans =
           juanStrings
               .map((s) => int.tryParse(s))
@@ -999,6 +1020,60 @@ class _WorkPickerPageState extends State<WorkPickerPage>
         loading = false;
       });
     }
+  }
+
+  /// 解析一部作品的**真實卷號**清單，優先順序：
+  /// 1. 聯網時查經目 TOC（`/stable/works/toc`，含「存卷」等非 1 起手的
+  ///    原書卷次），並併入本機已下載的卷號（部分下載時下拉仍完整）；
+  /// 2. 離線／TOC 失敗時用本機已下載的卷號（磁碟上的真實卷次）；
+  /// 3. 都没有才退回經目標題 `(N卷)` 推定的 `1..N`。
+  ///
+  /// 國圖善本 D8680「佛說佛名經（存卷七）」只有卷 7：經目推定值會給
+  /// `['1']`，拿它打 `/stable/juans` 回空、顯示「CBETA 未回傳經卷內容」。
+  /// 本機已下載時 versions 記的正是真實卷 7。
+  ///
+  /// `unlisted` 為 true 表示伺服器明確回覆未收錄（TOC `num_found=0`）且本機
+  /// 無卷：J 系／部分 X 系作品在經目裡、stable 資料庫卻沒有正文，推定卷號
+  /// 打 API 必然失敗，呼叫端直接提示收錄狀態即可。
+  Future<({List<String> juans, bool unlisted})> _resolveRealJuans(
+    String work,
+    AllWorksEntry? catalogEntry,
+  ) async {
+    final local = downloadManager
+        .versionsForWork(work)
+        .map((version) => version.juan)
+        .toSet();
+    if (!offlineMode) {
+      try {
+        final payload = await _getJson('works/toc', {'work': work});
+        final tocJuans = tocJuansFromDecoded(payload);
+        if (tocJuans.isNotEmpty) {
+          return (juans: {...tocJuans, ...local}.toList(), unlisted: false);
+        }
+        final rawNumFound = payload['num_found'];
+        final numFound = rawNumFound is int
+            ? rawNumFound
+            : int.tryParse('$rawNumFound');
+        if (numFound == 0 && local.isEmpty) {
+          return (juans: const <String>[], unlisted: true);
+        }
+      } catch (_) {
+        // TOC 查詢失敗不阻斷開卷，退回本機／經目推定值。
+      }
+    } else if (local.isEmpty) {
+      // 聯網閱讀時順帶存下的備份卷不記下載版本；掃一次經卷清單（按世代
+      // 快取）才能讓離線模式也看到真實卷號。
+      try {
+        final refs = await scriptureVolumeStore.listRefs();
+        local.addAll(
+          refs.where((ref) => ref.work == work).map((ref) => ref.juan),
+        );
+      } catch (_) {
+        // 清單掃不動就退回經目推定值。
+      }
+    }
+    if (local.isNotEmpty) return (juans: local.toList(), unlisted: false);
+    return (juans: catalogEntry?.juans ?? const <String>[], unlisted: false);
   }
 
   List<Object> get visibleCreatorRows {

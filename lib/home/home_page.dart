@@ -2155,9 +2155,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       await _openPassage(passage);
     } catch (error) {
       if (!mounted) return;
+      // 未收錄（stable 資料庫明確回 num_found=0）直接顯示專屬文案，
+      // 不加「無法開啟」前綴，避免使用者把資料缺口誤當成 App 故障。
+      final message = error is CbetaWorkNotListed
+          ? error.toString()
+          : '無法開啟經目結果：$error';
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('無法開啟經目結果：$error')));
+      ).showSnackBar(SnackBar(content: Text(message)));
     }
   }
 

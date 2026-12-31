@@ -79,7 +79,11 @@ Future<List<String>> fetchWorkTocJuans(String work) async {
 }
 
 /// TOC 是樹狀結構，每個節點都帶 `juan`；去重排序後即為真實卷號。
-List<String> parseTocJuans(String body) {
+List<String> parseTocJuans(String body) =>
+    tocJuansFromDecoded(jsonDecode(body));
+
+/// 同 [parseTocJuans]，接受已解碼的回應（側欄的 `_getJson` 已解過一次）。
+List<String> tocJuansFromDecoded(Object? decoded) {
   final juans = <int>{};
   void visit(Object? node) {
     if (node is Map) {
@@ -96,7 +100,7 @@ List<String> parseTocJuans(String body) {
     }
   }
 
-  visit(jsonDecode(body));
+  visit(decoded);
   final sorted = juans.toList()..sort();
   return [for (final juan in sorted) '$juan'];
 }

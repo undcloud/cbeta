@@ -130,6 +130,23 @@ Future<ScripturePassage> resolveCatalogWorkPassage(
   return resolveWorkPassage({...result, 'work': work});
 }
 
+/// 經目有條目、但 CBETA stable 資料庫明確回覆未收錄（TOC `num_found=0`）。
+/// 例：JA141 等 J 系／部分 X 系作品。與網路失敗區分開，呼叫端直接提示
+/// 收錄狀態，不讓使用者把資料缺口誤當成連線問題或 App 故障。
+class CbetaWorkNotListed implements Exception {
+  const CbetaWorkNotListed(this.work);
+
+  final String work;
+
+  @override
+  String toString() => cbetaNotListedMessage(work);
+}
+
+/// 「尚未收錄」的統一文案（經目卡片與側欄開卷共用，避免兩處措辭漂移）。
+String cbetaNotListedMessage(String work) =>
+    'CBETA 線上資料庫尚未收錄《$work》，無法線上載入經文；'
+    '等待官方補齊資料或向開發者反饋情況。';
+
 Future<ScripturePassage> resolveWorkPassage(
   Map<String, dynamic> item, {
   String? targetLinehead,
@@ -148,7 +165,8 @@ Future<ScripturePassage> resolveWorkPassage(
       targetLinehead: targetLinehead,
     );
   } catch (error) {
-    if (isNetworkFailure(error)) {
+    if (error is CbetaWorkNotListed || isNetworkFailure(error)) {
+      // 線上未收錄／連不上時，本機若備有卷（鏡像匯入／聯網備份）仍可打開。
       final local = await localWorkPassage(
         work,
         targetLinehead: targetLinehead,
@@ -179,7 +197,16 @@ Future<ScripturePassage> resolveWorkPassageOnline(
       .whereType<Map<String, dynamic>>()
       .firstOrNull;
   final juans = tocJuanEntries(toc);
-  if (juans.isEmpty) throw const FormatException('此作品沒有可讀取的卷');
+  if (juans.isEmpty) {
+    // 伺服器明確回 num_found=0 ＝未收錄（不同於收錄了但沒有卷資料），
+    // 用專屬異常讓呼叫端顯示「尚未收錄」文案。
+    final rawNumFound = payload['num_found'];
+    final numFound = rawNumFound is int
+        ? rawNumFound
+        : int.tryParse('$rawNumFound');
+    if (numFound == 0) throw CbetaWorkNotListed(work);
+    throw const FormatException('此作品沒有可讀取的卷');
+  }
 
   final availableJuans =
       juans
