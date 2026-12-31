@@ -323,6 +323,7 @@ class _CatalogFacetIndex {
   Map<String, int>? _creatorYearById;
   Map<String, String>? _creatorDynastyById;
   Map<String, Set<String>>? _creatorDynastiesById;
+  Map<String, bool>? _creatorHasUnknownWorkById;
 
   /// work → 朝代起始年（公元前負值）。與 buildWorkEraYear 同結果，這裡多一層
   /// 按 `dynasties` 身分的快取，chip 排序與結果排序共用。
@@ -434,6 +435,7 @@ class _CatalogFacetIndex {
     final yearById = <String, int>{};
     final dynastyById = <String, String>{};
     final dynastiesById = <String, Set<String>>{};
+    final hasUnknownWorkById = <String, bool>{};
 
     for (final entry in creators.values) {
       if (entry.name.isEmpty || entry.id.isEmpty) continue;
@@ -442,6 +444,7 @@ class _CatalogFacetIndex {
       final dynastiesForId = <String>{};
       int? earliestYear;
       String? earliestDynasty;
+      var hasUnknownWork = false;
       for (final work in entry.works) {
         final dynasty = dynastyNameByWork[work.work];
         if (dynasty != null) {
@@ -451,6 +454,8 @@ class _CatalogFacetIndex {
             earliestYear = year;
             earliestDynasty = dynasty;
           }
+        } else {
+          hasUnknownWork = true;
         }
       }
       if (earliestYear != null) {
@@ -458,6 +463,7 @@ class _CatalogFacetIndex {
         dynastyById[entry.id] = earliestDynasty ?? '';
       }
       dynastiesById[entry.id] = dynastiesForId;
+      hasUnknownWorkById[entry.id] = hasUnknownWork;
     }
 
     final sorted = <String, List<String>>{};
@@ -477,6 +483,7 @@ class _CatalogFacetIndex {
     _creatorYearById = yearById;
     _creatorDynastyById = dynastyById;
     _creatorDynastiesById = dynastiesById;
+    _creatorHasUnknownWorkById = hasUnknownWorkById;
     _creatorChipCreatorsSource = creators;
     _creatorChipDynastySource = dynasties;
   }
@@ -526,19 +533,10 @@ class _CatalogFacetIndex {
     for (final id in ids) {
       final dynastiesForId = _creatorDynastiesById?[id];
       if (dynastiesForId == null || dynastiesForId.isEmpty) return true;
-      CreatorEntry? entry;
-      for (final candidate in creators.values) {
-        if (candidate.id == id) {
-          entry = candidate;
-          break;
-        }
-      }
-      if (entry != null &&
-          entry.works.any(
-            (work) => dynastyByWork(dynasties)[work.work] == null,
-          )) {
-        return true;
-      }
+      // 建表时已算好「該 id 有無查不到朝代的作品」，直接查表取代線性掃
+      // creators.values + entry.works.any（低端機熱路徑）。查不到＝本地無此
+      // id（純線上編號），沿用舊邏輯跳過、不 return true。
+      if (_creatorHasUnknownWorkById?[id] ?? false) return true;
     }
     return false;
   }
