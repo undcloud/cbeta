@@ -1590,7 +1590,7 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                 _currentSnippet = hitTarget.snippet;
                 final queryRanges = showLocalSearch
                     ? const <({int start, int end})>[]
-                    : matchRangesIn(
+                    : highlightMatchRangesIn(
                         layout.text,
                         widget.query,
                         minStart: targetOffset,

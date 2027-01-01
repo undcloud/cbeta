@@ -704,6 +704,7 @@ return scriptureDisplaySettings.showSimplifiedText
 - 阅读页不再抽取页首 metadata 行：卷题（置中）与作译者（靠右、`0.8×`、淡色）都在正文区块原位排版。两者都用不可见 `WidgetSpan` 留白达成对齐（同一段文字才能整段选取），留白与可能存在的段前换行都由 `_alignedBlockLeadingLength`（卷题 2、作译者 2 或 1）统一计数，`buildScriptureTextLayout` 的 `lineStarts` 与 `interactivePassageText` 必须用同一个函数，否则位移会整段偏一位；卷题与作译者相邻时不插空行（`_isFollowedByByline` → `_needsParagraphBreak`／`_needsVolumeTitleBreak`），两端规则也要一致。量测用的 spans 与真正渲染的 spans 同源，因此简繁显示模式下都会经 `displayInlineSpan` 转换且宽度不会量错；
 - `WidgetSpan` 内的文字（当前主要是表格）不在纯文字位移系统中，改用 `highlightedWidget` 直接字符串比对来高亮（卷内搜索使用黄色、全局搜索使用绿色）；
 - 关键字高亮以 `_matchRangesIn(layout.text, query)` 先算出所有命中范围，再与每个文字片段求交集；因此跨经文行、跨校勘标记的命中（如「四大五｜蕴迁变」的「五蕴」）也能正确高亮。
+- 首页全域正文高亮与离线索引使用相同的空白／标点正規化，并兼容简体查询；像「慧，遠」命中「慧远」时，会分别高亮「慧」与「遠」，中间符号保持不高亮。卷内搜索仍采用连续文字匹配。
 
 ### 10.1 分块渲染与跨区块选取
 

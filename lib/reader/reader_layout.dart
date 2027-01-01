@@ -1,9 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/gestures.dart';
 import '../scripture/models.dart';
 import '../scripture/parser.dart';
 import '../scripture/reader_blocks.dart';
 import '../scripture/source_text.dart';
+import '../scripture/sidx_norm.dart';
 import '../search/conversion.dart';
 import '../settings/display_settings.dart';
 import '../widgets/display_text.dart';
@@ -769,6 +772,63 @@ List<({int start, int end})> matchRangesIn(
   return ranges;
 }
 
+/// 找出正規化後相符的文字範圍；空白與標點不納入高亮範圍。
+List<({int start, int end})> highlightMatchRangesIn(
+  String text,
+  String query, {
+  int minStart = 0,
+}) {
+  if (query.isEmpty || text.isEmpty) return const [];
+  final normalizedText = normalizeScriptureSource(text);
+  final searchableText = utf8.decode(normalizedText.bytes);
+  if (searchableText.isEmpty) return const [];
+  final sourceOffsets = <int>[];
+  var byteOffset = 0;
+  for (final rune in searchableText.runes) {
+    final sourceOffset = normalizedText.sourceStart(byteOffset);
+    sourceOffsets.add(sourceOffset);
+    if (rune > 0xFFFF) sourceOffsets.add(sourceOffset);
+    byteOffset += utf8ByteLength(rune);
+  }
+
+  final ranges = <({int start, int end})>{};
+  for (final form in _queryForms(query)) {
+    final searchableQuery = utf8.decode(normalizeScriptureSource(form).bytes);
+    if (searchableQuery.isEmpty) continue;
+    final queryRunes = searchableQuery.runes.toList();
+    var searchFrom = 0;
+    while (true) {
+      final matchStart = searchableText.indexOf(searchableQuery, searchFrom);
+      if (matchStart < 0) break;
+      if (sourceOffsets[matchStart] >= minStart) {
+        var queryOffset = 0;
+        for (final rune in queryRunes) {
+          final sourceStart = sourceOffsets[matchStart + queryOffset];
+          final sourceEnd = sourceStart + (rune > 0xFFFF ? 2 : 1);
+          ranges.add((start: sourceStart, end: sourceEnd));
+          queryOffset += rune > 0xFFFF ? 2 : 1;
+        }
+      }
+      searchFrom = matchStart + searchableQuery.length;
+    }
+  }
+  final ordered = ranges.toList()
+    ..sort((left, right) => left.start.compareTo(right.start));
+  final merged = <({int start, int end})>[];
+  for (final range in ordered) {
+    if (merged.isNotEmpty && range.start <= merged.last.end) {
+      final previous = merged.removeLast();
+      merged.add((
+        start: previous.start,
+        end: range.end > previous.end ? range.end : previous.end,
+      ));
+    } else {
+      merged.add(range);
+    }
+  }
+  return merged;
+}
+
 TextSpan interactivePassageText(
   BuildContext context,
   ScripturePassage passage,
@@ -1454,26 +1514,17 @@ TextSpan interactivePassageText(
 
 TextSpan highlightedPassageText(String text, String query, {int? startAt}) {
   if (query.isEmpty) return TextSpan(text: text);
-  final lowerText = text.toLowerCase();
-  final lowerQuery = query.toLowerCase();
-  final matches = <int>[];
-  var searchFrom = startAt ?? 0;
-  while (true) {
-    final index = lowerText.indexOf(lowerQuery, searchFrom);
-    if (index < 0) break;
-    matches.add(index);
-    searchFrom = index + lowerQuery.length;
-  }
+  final matches = highlightMatchRangesIn(text, query, minStart: startAt ?? 0);
   if (matches.isEmpty) return TextSpan(text: text);
   final spans = <TextSpan>[];
   var cursor = 0;
-  for (final matchIndex in matches) {
-    if (matchIndex > cursor) {
-      spans.add(TextSpan(text: text.substring(cursor, matchIndex)));
+  for (final range in matches) {
+    if (range.start > cursor) {
+      spans.add(TextSpan(text: text.substring(cursor, range.start)));
     }
     spans.add(
       TextSpan(
-        text: text.substring(matchIndex, matchIndex + query.length),
+        text: text.substring(range.start, range.end),
         style: const TextStyle(
           backgroundColor: Color(0xFFDDEDE8),
           color: Color(0xFF145D54),
@@ -1481,7 +1532,7 @@ TextSpan highlightedPassageText(String text, String query, {int? startAt}) {
         ),
       ),
     );
-    cursor = matchIndex + query.length;
+    cursor = range.end;
   }
   if (cursor < text.length) {
     spans.add(TextSpan(text: text.substring(cursor)));
@@ -1499,26 +1550,17 @@ TextSpan _highlightAllMatches(
   bool active = false,
 }) {
   if (query.isEmpty) return TextSpan(text: text);
-  final lowerText = text.toLowerCase();
-  final lowerQuery = query.toLowerCase();
-  final matches = <int>[];
-  var searchFrom = 0;
-  while (true) {
-    final index = lowerText.indexOf(lowerQuery, searchFrom);
-    if (index < 0) break;
-    matches.add(index);
-    searchFrom = index + lowerQuery.length;
-  }
+  final matches = highlightMatchRangesIn(text, query);
   if (matches.isEmpty) return TextSpan(text: text);
   final spans = <TextSpan>[];
   var cursor = 0;
-  for (final matchIndex in matches) {
-    if (matchIndex > cursor) {
-      spans.add(TextSpan(text: text.substring(cursor, matchIndex)));
+  for (final range in matches) {
+    if (range.start > cursor) {
+      spans.add(TextSpan(text: text.substring(cursor, range.start)));
     }
     spans.add(
       TextSpan(
-        text: text.substring(matchIndex, matchIndex + query.length),
+        text: text.substring(range.start, range.end),
         style: TextStyle(
           backgroundColor: active
               ? const Color(0xFFFFE08A)
@@ -1528,7 +1570,7 @@ TextSpan _highlightAllMatches(
         ),
       ),
     );
-    cursor = matchIndex + query.length;
+    cursor = range.end;
   }
   if (cursor < text.length) {
     spans.add(TextSpan(text: text.substring(cursor)));

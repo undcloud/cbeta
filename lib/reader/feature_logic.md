@@ -153,8 +153,10 @@
   ±600 字範圍找最近的相同文字，再退回全文最近命中），換算走
   `layoutEditableOffsetForSource`；沒有來源位移時才用逐行行號，行號也找不到才退回
   段落錨點搭配 kwic 比對。卷题、卷末尾题与作译者都按正文定位；
-- `highlightedPassageText` / `interactivePassageText` / `matchRangesIn`：
-  关键字高亮（跨折叠符号、跨行）与可交互 span；
+- `highlightedPassageText` / `interactivePassageText`：
+  全域搜尋高亮使用与索引相同的空白／标点正規化，逐字映回原文并兼容简体查询，因此
+  「慧，遠」搜尋「慧远」会分别高亮命中字符、保留中间标点原样；卷内搜尋仍用
+  `matchRangesIn` 连续匹配，避免改变其命中范围与定位；
 - 偈颂校勘注统一由 `_verseCellIndexForNote` 归属到唯一一格：优先用解析器
   记录的 `verseCellIndex`，旧数据按位移推导，位移正好落在格尾时归前一格。
   `_verseCellRenderedTexts`、`layoutEditableOffsetForSource`、
