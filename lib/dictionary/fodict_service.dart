@@ -744,7 +744,6 @@ class FodictService {
   Future<List<String>> findKeySuggestions(
     String baseDir,
     String query, {
-    Set<String>? dictionaryIds,
     bool Function()? shouldCancel,
     int maxResults = 100,
   }) => AppLog.traced(
@@ -752,7 +751,6 @@ class FodictService {
     () => _findKeySuggestionsImpl(
       baseDir,
       query,
-      dictionaryIds: dictionaryIds,
       shouldCancel: shouldCancel,
       maxResults: maxResults,
     ),
@@ -761,7 +759,6 @@ class FodictService {
   Future<List<String>> _findKeySuggestionsImpl(
     String baseDir,
     String query, {
-    required Set<String>? dictionaryIds,
     required bool Function()? shouldCancel,
     required int maxResults,
   }) async {
@@ -771,13 +768,9 @@ class FodictService {
     bool cancelled() => shouldCancel?.call() ?? false;
     if (cancelled()) return const [];
 
-    final dictionaries = (await getDictionaries(baseDir))
-        .where(
-          (dict) =>
-              _isTraditionalKeyDictionary(dict) &&
-              (dictionaryIds == null || dictionaryIds.contains(dict.id)),
-        )
-        .toList();
+    final dictionaries = (await getDictionaries(
+      baseDir,
+    )).where(_isTraditionalKeyDictionary).toList();
     final suggestions = <_KeySuggestion>[];
     final retainedKeys = <String>{};
 

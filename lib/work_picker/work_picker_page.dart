@@ -190,7 +190,6 @@ class _WorkPickerPageState extends State<WorkPickerPage>
   final FodictService _fodictService = FodictService();
   List<FodictEntry> dictionaryResults = [];
   List<FodictInfo> availableDictionaries = [];
-  Set<String> selectedDictionaries = {};
   bool loadingDictionaries = true;
   bool loadingDictionaryResults = false;
   bool dictionarySelectionExpanded = false;
@@ -429,12 +428,6 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     await _loadRemoteDictionaries();
     if (!mounted) return;
 
-    final allIds = <String>{
-      ...availableDictionaries.map((dict) => dict.id),
-      ..._remoteDictionaries.map((dict) => dict.id),
-    };
-    setState(() => selectedDictionaries = allIds);
-
     final downloadable = _remoteDictionaries
         .where(
           (dict) =>
@@ -582,16 +575,8 @@ class _WorkPickerPageState extends State<WorkPickerPage>
       if (!mounted) return;
       // 先在背景把 key sidecar 備妥，第一次字典查詢才不必逐部解析 `.dat`。
       unawaited(_fodictService.warmKeyIndexes(baseDir));
-      final ids = dicts.map((dictionary) => dictionary.id).toSet();
-      final oldIds = availableDictionaries
-          .map((dictionary) => dictionary.id)
-          .toSet();
       setState(() {
         availableDictionaries = dicts;
-        selectedDictionaries = {
-          ...selectedDictionaries.where(ids.contains),
-          ...ids.difference(oldIds),
-        };
         loadingDictionaries = false;
         dictionaryError = null;
       });
@@ -1885,7 +1870,9 @@ class _WorkPickerPageState extends State<WorkPickerPage>
   }
 
   String get _dictionaryCountScope {
-    final ids = selectedDictionaries.toList()..sort();
+    final ids =
+        availableDictionaries.map((dictionary) => dictionary.id).toList()
+          ..sort();
     return '${_fodictBaseDir ?? ''}|${ids.join(',')}';
   }
 
@@ -1898,7 +1885,6 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     return _fodictService.findKeySuggestions(
       baseDir,
       input,
-      dictionaryIds: Set<String>.of(selectedDictionaries),
       shouldCancel: isCancelled,
     );
   }
@@ -1999,19 +1985,14 @@ class _WorkPickerPageState extends State<WorkPickerPage>
       add(SimplifiedTraditionalConverter.toTraditionalDisplay(query));
     }
 
-    bool isSelected(FodictEntry entry) =>
-        selectedDictionaries.length == availableDictionaries.length ||
-        selectedDictionaries.contains(entry.dictionaryId);
-
     for (final variant in variants) {
       final results = await _fodictService.searchByKey(
         _fodictBaseDir!,
         variant,
         maxResults: 200,
       );
-      final filtered = results.where(isSelected).toList();
-      if (filtered.isEmpty) continue;
-      return (query: variant, results: filtered);
+      if (results.isEmpty) continue;
+      return (query: variant, results: results);
     }
     return (query: query, results: const <FodictEntry>[]);
   }
@@ -2297,7 +2278,7 @@ class _WorkPickerPageState extends State<WorkPickerPage>
                 Expanded(
                   child: Text(
                     displayText(
-                      '字典選擇（${selectedDictionaries.length}/${availableDictionaries.length}）',
+                      '字典管理（已安裝 ${availableDictionaries.length} 部）',
                       context,
                     ),
                     style: Theme.of(context).textTheme.titleSmall,
@@ -2355,26 +2336,6 @@ class _WorkPickerPageState extends State<WorkPickerPage>
       padding: const EdgeInsets.symmetric(horizontal: 4),
       child: Row(
         children: [
-          TextButton(
-            onPressed: availableDictionaries.isEmpty
-                ? null
-                : () => setState(() {
-                    if (selectedDictionaries.length ==
-                        availableDictionaries.length) {
-                      selectedDictionaries.clear();
-                    } else {
-                      selectedDictionaries = availableDictionaries
-                          .map((dict) => dict.id)
-                          .toSet();
-                    }
-                  }),
-            child: Text(
-              selectedDictionaries.length == availableDictionaries.length
-                  ? displayText('全不選', context)
-                  : displayText('全選', context),
-            ),
-          ),
-          const SizedBox(width: 4),
           Expanded(
             child: manager.hasQueuedItems
                 ? Text(
@@ -2447,7 +2408,6 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     final bundled = manager.isBundled(id);
     final update = remote != null && manager.hasUpdate(remote);
     final current = manager.currentTask?.id == id;
-    final selected = selectedDictionaries.contains(id);
     final name = local?.name ?? remote?.name ?? id;
     FodictDownloadTask? task;
     for (final item in manager.queue) {
@@ -2487,27 +2447,9 @@ class _WorkPickerPageState extends State<WorkPickerPage>
         ? _buildDictionaryTaskProgress(subtitleStyle)
         : Text(subtitle.toString(), style: subtitleStyle);
 
-    if (installed) {
-      return CheckboxListTile(
-        value: selected,
-        onChanged: (value) => setState(() {
-          if (value == true) {
-            selectedDictionaries.add(id);
-          } else {
-            selectedDictionaries.remove(id);
-          }
-        }),
-        title: Text(displayText(name, context)),
-        subtitle: subtitleWidget,
-        isThreeLine: current,
-        secondary: actions,
-        dense: true,
-        controlAffinity: ListTileControlAffinity.leading,
-      );
-    }
     return ListTile(
       leading: Icon(
-        bundled ? Icons.menu_book_rounded : Icons.book_outlined,
+        installed || bundled ? Icons.menu_book_rounded : Icons.book_outlined,
         size: 20,
       ),
       title: Text(displayText(name, context)),

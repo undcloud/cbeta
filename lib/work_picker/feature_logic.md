@@ -17,6 +17,9 @@
 - 詞典 tab：查词结果经 `dictionary/dictionary_sticky_headers.dart` 的
   `DictionaryStickyHeader` 吸顶展示，可下载/删除词库
   （`dictionary/fodict_download_manager.dart`）；
+- 词典列表不显示启用勾选框；所有已安装词典自动参与查询，下载后自动纳入、
+  卸载后不再参与；符合繁体范围的词典也自动参与候选与排序。右侧下载管理旁的
+  “下载”按钮仍按原流程下载所有可下载词典；
 - 經目查詢 / Goto tab 的线上请求走 `search/search_api.dart` 与
   `search/passage_resolver.dart`；
 - **開卷卷號解析**（`_openWork` → `_resolveRealJuans`）：經目標題 `(N卷)` 只是
