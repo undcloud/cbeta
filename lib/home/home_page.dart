@@ -3394,6 +3394,14 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
                             _fodictBaseDir!,
                             candidates,
                           ),
+                    keySuggestionFinder: _fodictBaseDir == null
+                        ? null
+                        : (input, isCancelled) =>
+                              _fodictService.findKeySuggestions(
+                                _fodictBaseDir!,
+                                input,
+                                shouldCancel: isCancelled,
+                              ),
                     countScope: _fodictBaseDir,
                     anchorKey: searchFieldAnchorKey,
                     onFilterTap: _toggleFilterPanel,

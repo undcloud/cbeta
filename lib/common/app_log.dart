@@ -987,6 +987,7 @@ class AppLog {
     'picker.json': 'w1',
     'dictionary.search': 'f1',
     'dictionary.warm': 'f2',
+    'dictionary.suggest': 'f3',
     'ai.search': 'i1',
     'catalog.load': 't1',
     'update.downloadApk': 'u1',

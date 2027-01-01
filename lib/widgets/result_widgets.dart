@@ -57,6 +57,7 @@ class SearchField extends StatelessWidget {
     required this.onClear,
     this.onSelectionChanged,
     this.keyMatchCounter,
+    this.keySuggestionFinder,
     this.countScope,
     this.anchorKey,
     this.onFilterTap,
@@ -69,6 +70,7 @@ class SearchField extends StatelessWidget {
   final VoidCallback onClear;
   final ValueChanged<SearchSelection?>? onSelectionChanged;
   final KeyMatchCounter? keyMatchCounter;
+  final DictionaryKeySuggestionFinder? keySuggestionFinder;
   final String? countScope;
   final GlobalKey? anchorKey;
 
@@ -109,6 +111,7 @@ class SearchField extends StatelessWidget {
                 onSearch: onSearch,
                 onSelectionChanged: onSelectionChanged,
                 keyMatchCounter: keyMatchCounter,
+                keySuggestionFinder: keySuggestionFinder,
                 countScope: countScope,
                 textBuilder: (text) => displayText(text, context),
                 displayListenable: scriptureDisplaySettings,

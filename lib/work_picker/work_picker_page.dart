@@ -1884,7 +1884,24 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     }
   }
 
-  String get _dictionaryCountScope => _fodictBaseDir ?? '';
+  String get _dictionaryCountScope {
+    final ids = selectedDictionaries.toList()..sort();
+    return '${_fodictBaseDir ?? ''}|${ids.join(',')}';
+  }
+
+  Future<List<String>> _dictionaryKeySuggestionFinder(
+    String input,
+    bool Function() isCancelled,
+  ) {
+    final baseDir = _fodictBaseDir;
+    if (baseDir == null) return Future.value(const []);
+    return _fodictService.findKeySuggestions(
+      baseDir,
+      input,
+      dictionaryIds: Set<String>.of(selectedDictionaries),
+      shouldCancel: isCancelled,
+    );
+  }
 
   Future<Map<String, int>> _dictionaryKeyMatchCounter(
     List<String> candidates,
@@ -2108,6 +2125,9 @@ class _WorkPickerPageState extends State<WorkPickerPage>
                   _dictionaryPendingSelection = selection,
               onFieldTap: _collapseDictionarySelectionForInput,
               keyMatchCounter: _dictionaryKeyMatchCounter,
+              keySuggestionFinder: _fodictBaseDir == null
+                  ? null
+                  : _dictionaryKeySuggestionFinder,
               countScope: _dictionaryCountScope,
               textBuilder: (text) => displayText(text, context),
               displayListenable: scriptureDisplaySettings,

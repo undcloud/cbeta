@@ -85,6 +85,9 @@ String? matchHistoricalSelection(
 typedef KeyMatchCounter =
     Future<Map<String, int>> Function(List<String> candidates);
 
+typedef DictionaryKeySuggestionFinder =
+    Future<List<String>> Function(String input, bool Function() isCancelled);
+
 /// 依「選中候選 → 精確歷史選擇 → 候選框第一項」決定實際查詢詞。
 ///
 /// 未選擇候選時直接用候選框第一項，不再依詞典命中數改選其他候選；

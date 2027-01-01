@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-/// 一部詞典的 key 索引（只用於候選命中數統計）。
+/// 一部詞典的 key 索引（候選命中數統計與詞條候選共用）。
 ///
 /// 它是 `fodict.dat` 的**派生物**，可以隨時刪除並重建；`.dat` 才是真相源。
 /// 與含釋義的 `ParsedDictionary` 分開存放，統計才不會把正文擠出快取。

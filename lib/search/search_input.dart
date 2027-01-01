@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'candidates.dart';
 import 'conversion.dart';
+import 'goto.dart';
 import 'history.dart';
 
 class SearchInput extends StatefulWidget {
@@ -21,6 +22,7 @@ class SearchInput extends StatefulWidget {
     this.onSelectionChanged,
     this.onFieldTap,
     this.keyMatchCounter,
+    this.keySuggestionFinder,
     this.countScope,
     this.textInputAction = TextInputAction.search,
     this.style,
@@ -49,6 +51,9 @@ class SearchInput extends StatefulWidget {
 
   /// 查詢每個候選在字典 key 中的命中次數；null 時不顯示次數。
   final KeyMatchCounter? keyMatchCounter;
+
+  /// 非同步查找包含輸入文字的繁體詞典 key 候選。
+  final DictionaryKeySuggestionFinder? keySuggestionFinder;
 
   /// 字典範圍（例如已選詞典）變更時，重新統計命中次數。
   final String? countScope;
@@ -79,7 +84,11 @@ class _SearchInputState extends State<SearchInput> {
   final Map<String, int> _hitCounts = {};
   final Set<String> _countingCandidates = {};
   Timer? _countDebounce;
+  Timer? _suggestionDebounce;
   int _scopeToken = 0;
+  int _suggestionToken = 0;
+  String? _dictionarySuggestionsFor;
+  List<String> _dictionarySuggestions = const [];
 
   @override
   void initState() {
@@ -123,11 +132,15 @@ class _SearchInputState extends State<SearchInput> {
     }
     if (oldWidget.countScope != widget.countScope ||
         (oldWidget.keyMatchCounter == null) !=
-            (widget.keyMatchCounter == null)) {
+            (widget.keyMatchCounter == null) ||
+        (oldWidget.keySuggestionFinder == null) !=
+            (widget.keySuggestionFinder == null) ||
+        oldWidget.showCandidates != widget.showCandidates) {
       _scopeToken++;
       _countDebounce?.cancel();
       _hitCounts.clear();
       _countingCandidates.clear();
+      _invalidateDictionarySuggestions();
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _refreshOverlay();
@@ -138,6 +151,7 @@ class _SearchInputState extends State<SearchInput> {
   void dispose() {
     _scopeToken++;
     _countDebounce?.cancel();
+    _invalidateDictionarySuggestions();
     _hideOverlay();
     _focusNode.removeListener(_handleFocusChanged);
     if (widget.focusNode == null) _focusNode.dispose();
@@ -173,6 +187,7 @@ class _SearchInputState extends State<SearchInput> {
   void _handleFocusChanged() {
     if (!_focusNode.hasFocus) {
       _selectedText = null;
+      _invalidateDictionarySuggestions();
       _hideOverlay();
       return;
     }
@@ -188,6 +203,7 @@ class _SearchInputState extends State<SearchInput> {
       return;
     }
     _lastText = text;
+    _invalidateDictionarySuggestions();
     if (_pendingSelection != null) {
       _pendingSelection = null;
       widget.onSelectionChanged?.call(null);
@@ -208,7 +224,7 @@ class _SearchInputState extends State<SearchInput> {
   int _traditionalGroup(String query) =>
       SimplifiedTraditionalConverter.ranksAsTraditional(query) ? 0 : 1;
 
-  List<SearchChoice> _currentChoices() {
+  List<SearchChoice> _currentChoices({bool includeSingle = false}) {
     final raw = widget.controller.text.trim();
     if (raw.isEmpty) {
       return buildHistoryChoices(
@@ -217,7 +233,11 @@ class _SearchInputState extends State<SearchInput> {
       ).take(widget.maxHistoryEntries).toList();
     }
     if (!widget.showCandidates) return const [];
-    final choices = buildSearchChoices(raw, _selections);
+    final choices = buildSearchChoices(
+      raw,
+      _selections,
+      includeSingle: includeSingle,
+    );
     return _applyHitCounts(choices).take(widget.maxChoiceRows).toList();
   }
 
@@ -291,14 +311,91 @@ class _SearchInputState extends State<SearchInput> {
     });
   }
 
+  void _invalidateDictionarySuggestions() {
+    _suggestionToken++;
+    _suggestionDebounce?.cancel();
+    _dictionarySuggestionsFor = null;
+    _dictionarySuggestions = const [];
+  }
+
+  List<SearchChoice> _currentDictionaryChoices({
+    required List<SearchChoice> ordinaryChoices,
+  }) {
+    final raw = widget.controller.text.trim();
+    if (_dictionarySuggestionsFor != raw || raw.isEmpty) return const [];
+    final ordinaryQueries = {
+      for (final choice in ordinaryChoices) ...[
+        choice.text.toLowerCase(),
+        choice.query.toLowerCase(),
+      ],
+    };
+    return [
+      for (final key in _dictionarySuggestions)
+        if (!ordinaryQueries.contains(key.toLowerCase()))
+          SearchChoice(text: key, query: key, rawInput: raw),
+    ];
+  }
+
+  ({List<SearchChoice> ordinary, List<SearchChoice> dictionary})
+  _currentChoicesWithDictionary() {
+    var ordinaryChoices = _currentChoices();
+    var dictionaryChoices = _currentDictionaryChoices(
+      ordinaryChoices: ordinaryChoices,
+    );
+    if (dictionaryChoices.isNotEmpty) {
+      ordinaryChoices = _currentChoices(includeSingle: true);
+      dictionaryChoices = _currentDictionaryChoices(
+        ordinaryChoices: ordinaryChoices,
+      );
+    }
+    return (ordinary: ordinaryChoices, dictionary: dictionaryChoices);
+  }
+
+  void _scheduleDictionarySuggestions() {
+    final finder = widget.keySuggestionFinder;
+    final raw = widget.controller.text.trim();
+    if (finder == null ||
+        !widget.showCandidates ||
+        raw.isEmpty ||
+        isCbetaGotoExpression(raw) ||
+        _dictionarySuggestionsFor == raw) {
+      return;
+    }
+
+    _dictionarySuggestionsFor = raw;
+    _dictionarySuggestions = const [];
+    final token = ++_suggestionToken;
+    _suggestionDebounce?.cancel();
+    _suggestionDebounce = Timer(const Duration(milliseconds: 180), () async {
+      bool isCancelled() =>
+          !mounted ||
+          token != _suggestionToken ||
+          widget.controller.text.trim() != raw;
+
+      try {
+        final keys = await finder(raw, isCancelled);
+        if (isCancelled()) return;
+        _dictionarySuggestions = keys;
+        _overlay?.markNeedsBuild();
+        _refreshOverlay();
+      } catch (error, stackTrace) {
+        if (isCancelled()) return;
+        debugPrint('字典詞條候選查找失敗：$error\n$stackTrace');
+      }
+    });
+  }
+
   void _refreshOverlay() {
     if (!mounted) return;
     if (!_focusNode.hasFocus || widget.controller.value.composing.isValid) {
       _hideOverlay();
       return;
     }
-    final choices = _currentChoices();
-    if (choices.isEmpty) {
+    _scheduleDictionarySuggestions();
+    final currentChoices = _currentChoicesWithDictionary();
+    final choices = currentChoices.ordinary;
+    final dictionaryChoices = currentChoices.dictionary;
+    if (choices.isEmpty && dictionaryChoices.isEmpty) {
       _hideOverlay();
       return;
     }
@@ -361,6 +458,7 @@ class _SearchInputState extends State<SearchInput> {
       isExplicit: true,
     );
     _pendingSelection = selection;
+    _invalidateDictionarySuggestions();
     widget.onSelectionChanged?.call(selection);
     final text = choice.text;
     setState(() => _selectedText = text);
@@ -407,8 +505,12 @@ class _SearchInputState extends State<SearchInput> {
   }
 
   Widget _buildOverlay(BuildContext overlayContext) {
-    final choices = _currentChoices();
-    if (choices.isEmpty) return const SizedBox.shrink();
+    final currentChoices = _currentChoicesWithDictionary();
+    final choices = currentChoices.ordinary;
+    final dictionaryChoices = currentChoices.dictionary;
+    if (choices.isEmpty && dictionaryChoices.isEmpty) {
+      return const SizedBox.shrink();
+    }
     final fieldContext = _fieldKey.currentContext;
     final renderBox = fieldContext?.findRenderObject() as RenderBox?;
     if (renderBox == null || !renderBox.hasSize) {
@@ -461,6 +563,17 @@ class _SearchInputState extends State<SearchInput> {
                         ) ...[
                           if (index > 0) const Divider(height: 1),
                           _buildChoiceTile(choices[index]),
+                        ],
+                        if (dictionaryChoices.isNotEmpty) ...[
+                          if (choices.isNotEmpty) const Divider(height: 1),
+                          for (
+                            var index = 0;
+                            index < dictionaryChoices.length;
+                            index++
+                          ) ...[
+                            if (index > 0) const Divider(height: 1),
+                            _buildChoiceTile(dictionaryChoices[index]),
+                          ],
                         ],
                       ],
                     ),

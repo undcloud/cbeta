@@ -79,8 +79,9 @@ List<SearchChoice> buildHistoryChoices(
 
 List<SearchChoice> buildSearchChoices(
   String rawInput,
-  Map<String, String> selections,
-) {
+  Map<String, String> selections, {
+  bool includeSingle = false,
+}) {
   final raw = rawInput.trim();
   if (raw.isEmpty) return const [];
   if (isCbetaGotoExpression(raw)) return const [];
@@ -139,6 +140,6 @@ List<SearchChoice> buildSearchChoices(
     add(historicalQuery, history: true);
   }
 
-  if (order.length <= 1) return const [];
+  if (order.length <= 1 && !includeSingle) return const [];
   return [for (final text in order) entries[text]!];
 }

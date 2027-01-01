@@ -289,7 +289,7 @@ Future<String> preferredQueryForInput(String rawInput);
 | 输入框内容 | 显示内容 |
 |---|---|
 | 空 | `buildHistoryChoices`：最近搜索记录（不显示标题），最多 8 行 |
-| 非空且 `showCandidates == true` | `buildSearchChoices`：实时转换候选，最多 20 行 |
+| 非空且 `showCandidates == true` | `buildSearchChoices`：实时转换候选，最多 20 行；完成后可追加繁体词典 key 候选 |
 | 非空且 `showCandidates == false` | 不显示候选 |
 
 `buildSearchChoices` 在以下情况返回空：
@@ -297,6 +297,8 @@ Future<String> preferredQueryForInput(String rawInput);
 - 输入为空；
 - 输入是 Goto 表达式；
 - 最终候选行数小于等于 1（只有一行时面板没有选择意义）。
+
+词典 key 补充候选独立于 `buildSearchChoices`：保留已有候选的展示与排序，防抖后异步查找当前范围内已安装的繁体词典；只读 key 索引，不载入释义。所有目标词典查完后才显示去重后的最多 100 条 key，按 key 字符数、输入匹配位置、字典顺序和字典内 key 顺序稳定排序。首页查全部已安装的繁体词典；词典查询页只查当前勾选的词典。候选行仅显示 key 本身。若 B 有独立候选，即使 A 原本只有一行，也会先显示该 A 行，再显示 B；没有 B 时仍保留原本单行候选不弹出的行为。
 
 ### 4.3 候选行顺序与标记
 
@@ -322,6 +324,8 @@ Future<String> preferredQueryForInput(String rawInput);
 - `字典 N`：该候选在所选词典 key 中的命中次数（统计完成后才显示）。
 
 界面**不显示**「預設」标签。`SearchChoice.labels` getter 仍然没有被 UI 直接使用，UI 在 `_buildChoiceTile` 中另行组装标签。
+
+词典 key 补充候选位于普通候选之后，以分隔线区分；不显示区块标题或字典来源。点击时将该 key 直接作为实际查询词。用户修改输入或词典范围变化时，会取消防抖任务、使旧搜索失效；扫描期间分批让出 UI isolate，过期任务不会展示结果。
 
 ### 4.4 词典 key 命中数排序
 
@@ -358,7 +362,7 @@ Future<String> preferredQueryForInput(String rawInput);
 - 最大高度 280，可滚动；
 - 不做键盘避让；键盘可能遮挡浮层；
 - 使用 `TapRegion` + 相同 `groupId` 与输入框保持焦点关联，点击浮层内部不会先触发失焦；
-- 系统 Material 列表样式，无标题、无说明文字，行间有分隔线；
+- 系统 Material 列表样式；普通候选与字典补充候选之间用分隔线区分，候选行不显示来源；
 - `displayListenable` 变化时重建输入框和浮层，使标签跟随简繁显示。
 
 ### 4.6 点击、提交、焦点
@@ -378,14 +382,14 @@ Future<String> preferredQueryForInput(String rawInput);
 
 ### 4.7 不扫描本地经文
 
-候选生成是同步的字符串处理，明确不做以下事情：
+普通简繁候选生成是同步的字符串处理；字典 key 补充候选是单独的异步索引扫描。两者都明确不做以下事情：
 
 - 不读取 `scriptureVolumeStore` 或任何已下载经文；
 - 不扫描经文正文，不统计卷数、命中位置或出现次数；
 - 不向 CBETA 服务器请求计数；
-- 不启动 isolate 或后台任务。
+- 不为候选启动经文扫描 isolate 或后台任务。
 
-首页和词典入口会异步统计**词典 key** 命中数，用于候选排序；这是独立的防抖任务，不读取经文，也不会阻塞候选首次显示。全文搜索在**用户提交之后**才可能扫描本地经卷（离线回退），这与候选生成无关。
+首页和词典入口会异步统计**词典 key** 命中数，用于候选排序；新增的字典词条区也会扫描词典 key 索引。两者都是独立的防抖任务，不读取释义或经文，也不会阻塞普通候选首次显示。全文搜索在**用户提交之后**才可能扫描本地经卷（离线回退），这与候选生成无关。
 
 ---
 
@@ -1053,6 +1057,7 @@ return scriptureDisplaySettings.showSimplifiedText
 - 共享 `SearchInput` 实时候选浮层、历史列表、标记合并、点击只填充、提交/输入法处理；
 - 首页、卷内搜索、经目查询、作译者查询、词典查询的候选接入；
 - 首页与词典查询使用「选中候选 / 精确历史 / 首选 + key 命中统计」；
+- 共享候选面板在普通候选之后异步追加繁体词典 key 候选（复用 key 索引、最多 100 条、输入变化可取消）；
 - 首页结果分为字典 / 佛典两个可折叠分区（2026-12-11 起经目不再是独立分区，改由佛典分区筛选面板的「僅匹配經目標題」chip 驱动）；字典初始 1 条可展开全部；佛典分区按作品（一级，默认折叠且懒惰渲染）→ 卷（二级）分组；
 - 词典查询记录 history + selection，且不执行 Goto；
 - 用户明确点选的词典候选不再做简繁字体回退；

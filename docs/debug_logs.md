@@ -264,6 +264,7 @@ tick）才倒成一輪 `event=call` 列，匯入結束時再倒一次；`event=t
 | `w1` | `picker.json` | `lib/work_picker/work_picker_page.dart` | 經目／選單 JSON 快取 |
 | `f1` | `dictionary.search` | `lib/dictionary/fodict_service.dart` | 詞典查詢 |
 | `f2` | `dictionary.warm` | 同上 | 詞典索引預熱 |
+| `f3` | `dictionary.suggest` | 同上 | 候選詞典 key 掃描 |
 | `i1` | `ai.search` | `lib/ai/ai_search_page.dart` | AI 語意檢索 |
 | `t1` | `catalog.load` | `lib/download/catalog_cache.dart` | 經目目錄載入 |
 | `u1` | `update.downloadApk` | `lib/app_update/app_update.dart` | APK 下載 |

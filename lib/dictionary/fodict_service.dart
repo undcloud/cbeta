@@ -2,7 +2,7 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, debugPrint;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 
@@ -68,7 +68,7 @@ ParsedDictionary parseFodictData(Uint8List data) {
   );
 }
 
-/// 只取 key 的解析入口，供候選命中數統計使用。
+/// 只取 key 的解析入口，供候選命中數統計與詞條候選使用。
 ///
 /// 必須和 [parseFodictData] 共用同一套格式判定與 key 抽取規則：全文式詞典的
 /// key 是從正文句讀切出來的，規則分叉會讓候選統計和字典分區對不上。
@@ -115,6 +115,22 @@ class FodictInfo {
   });
 }
 
+class _KeySuggestion {
+  const _KeySuggestion({
+    required this.key,
+    required this.length,
+    required this.matchOffset,
+    required this.dictionaryOrder,
+    required this.keyOrder,
+  });
+
+  final String key;
+  final int length;
+  final int matchOffset;
+  final int dictionaryOrder;
+  final int keyOrder;
+}
+
 class FodictService {
   static final FodictService _instance = FodictService._internal();
   factory FodictService() => _instance;
@@ -127,7 +143,7 @@ class FodictService {
   final LinkedHashMap<String, ParsedDictionary> _cache =
       LinkedHashMap<String, ParsedDictionary>();
 
-  /// 詞典 key 索引，只用於候選命中數統計。
+  /// 詞典 key 索引，供候選命中數統計與詞條候選共用。
   ///
   /// 和 [_cache] 分開是有原因的：統計要掃全部已安裝詞典，若共用一個 LRU，
   /// 統計就會把字典分區剛讀進來的釋義擠出去，兩個功能互相重解析同一批 `.dat`。
@@ -171,8 +187,7 @@ class FodictService {
 
   static const assetDictionaryIds = ['030.dila-dingfubao'];
 
-  /// 001–028 的詞典 key 是簡體，對繁體經文候選沒有參考價值；
-  /// 候選命中數只統計編號在 028 之後的詞典（內建 030 丁福保等）。
+  /// 001–028 的詞典 key 是簡體；繁體詞典候選與命中數只包含 028 之後的字典。
   static const _lastSimplifiedKeyDictionaryNumber = 28;
 
   static int? _dictionaryNumber(String id) {
@@ -183,6 +198,11 @@ class FodictService {
   static bool _countsTowardCandidates(FodictInfo dict) {
     final number = _dictionaryNumber(dict.id);
     return number == null || number > _lastSimplifiedKeyDictionaryNumber;
+  }
+
+  static bool _isTraditionalKeyDictionary(FodictInfo dict) {
+    final number = _dictionaryNumber(dict.id);
+    return number != null && number > _lastSimplifiedKeyDictionaryNumber;
   }
 
   static Future<String> defaultBaseDir() async {
@@ -321,7 +341,7 @@ class FodictService {
 
   /// 取一部詞典的 key 索引：內存 → `.keys` sidecar → 解析 `.dat`，由便宜到昂貴。
   ///
-  /// 只有最後一條路會碰 `.dat`，所以寫過 sidecar 之後，候選統計只剩讀
+  /// 只有最後一條路會碰 `.dat`，所以寫過 sidecar 之後，候選查找只剩讀
   /// 幾 KB 到幾百 KB 的小檔，也不必把釋義搬進快取。
   ///
   /// 同一部詞典的重複請求共用同一個 Future：開頁時背景預熱與使用者當下的
@@ -719,6 +739,111 @@ class FodictService {
       for (var index = 0; index < candidates.length; index++)
         candidates[index]: hits[index],
     };
+  }
+
+  Future<List<String>> findKeySuggestions(
+    String baseDir,
+    String query, {
+    Set<String>? dictionaryIds,
+    bool Function()? shouldCancel,
+    int maxResults = 100,
+  }) => AppLog.traced(
+    'dictionary.suggest',
+    () => _findKeySuggestionsImpl(
+      baseDir,
+      query,
+      dictionaryIds: dictionaryIds,
+      shouldCancel: shouldCancel,
+      maxResults: maxResults,
+    ),
+  );
+
+  Future<List<String>> _findKeySuggestionsImpl(
+    String baseDir,
+    String query, {
+    required Set<String>? dictionaryIds,
+    required bool Function()? shouldCancel,
+    required int maxResults,
+  }) async {
+    final needle = query.trim().toLowerCase();
+    if (needle.isEmpty || maxResults <= 0) return const [];
+
+    bool cancelled() => shouldCancel?.call() ?? false;
+    if (cancelled()) return const [];
+
+    final dictionaries = (await getDictionaries(baseDir))
+        .where(
+          (dict) =>
+              _isTraditionalKeyDictionary(dict) &&
+              (dictionaryIds == null || dictionaryIds.contains(dict.id)),
+        )
+        .toList();
+    final suggestions = <_KeySuggestion>[];
+    final retainedKeys = <String>{};
+
+    int compare(_KeySuggestion left, _KeySuggestion right) {
+      final byLength = left.length.compareTo(right.length);
+      if (byLength != 0) return byLength;
+      final byOffset = left.matchOffset.compareTo(right.matchOffset);
+      if (byOffset != 0) return byOffset;
+      final byDictionary = left.dictionaryOrder.compareTo(
+        right.dictionaryOrder,
+      );
+      if (byDictionary != 0) return byDictionary;
+      return left.keyOrder.compareTo(right.keyOrder);
+    }
+
+    for (
+      var dictionaryOrder = 0;
+      dictionaryOrder < dictionaries.length;
+      dictionaryOrder++
+    ) {
+      if (cancelled()) return const [];
+      FodictKeyIndex? index;
+      try {
+        index = await _loadKeyIndex(dictionaries[dictionaryOrder], baseDir);
+      } catch (error, stackTrace) {
+        debugPrint(
+          '詞典候選索引載入失敗（${dictionaries[dictionaryOrder].id}）：'
+          '$error\n$stackTrace',
+        );
+        continue;
+      }
+      if (cancelled()) return const [];
+      if (index == null) continue;
+
+      for (var keyOrder = 0; keyOrder < index.lowerKeys.length; keyOrder++) {
+        if (keyOrder % 512 == 0) {
+          if (cancelled()) return const [];
+          await Future<void>.delayed(Duration.zero);
+        }
+        final key = index.lowerKeys[keyOrder];
+        final matchOffset = key.indexOf(needle);
+        if (matchOffset < 0 || retainedKeys.contains(key)) continue;
+
+        final suggestion = _KeySuggestion(
+          key: key,
+          length: key.runes.length,
+          matchOffset: matchOffset,
+          dictionaryOrder: dictionaryOrder,
+          keyOrder: keyOrder,
+        );
+        var insertion = 0;
+        while (insertion < suggestions.length &&
+            compare(suggestions[insertion], suggestion) <= 0) {
+          insertion++;
+        }
+        if (insertion >= maxResults) continue;
+
+        suggestions.insert(insertion, suggestion);
+        retainedKeys.add(key);
+        if (suggestions.length > maxResults) {
+          retainedKeys.remove(suggestions.removeLast().key);
+        }
+      }
+    }
+
+    return [for (final suggestion in suggestions) suggestion.key];
   }
 
   Future<List<FodictEntry>> searchByKey(
