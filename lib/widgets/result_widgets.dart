@@ -1300,6 +1300,10 @@ class SearchResultCard extends StatelessWidget {
           Text(
             result.title,
             style: Theme.of(context).textTheme.titleMedium?.copyWith(
+              fontFamilyFallback: [
+                'CBETA Supplement',
+                ...?Theme.of(context).textTheme.titleMedium?.fontFamilyFallback,
+              ],
               color: const Color(0xFF176B67),
               fontWeight: FontWeight.w700,
             ),

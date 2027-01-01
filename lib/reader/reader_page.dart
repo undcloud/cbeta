@@ -1629,6 +1629,10 @@ class ScriptureReaderPageState extends State<ScriptureReaderPage>
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontFamily: 'Noto Sans TC',
+                                  fontFamilyFallback: const [
+                                    'CBETA Supplement',
+                                    'sans-serif',
+                                  ],
                                   fontSize: 18,
                                   fontWeight: FontWeight.w600,
                                   color: settings.textColor,

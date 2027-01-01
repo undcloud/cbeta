@@ -34,6 +34,8 @@
 - ~~点击固定经名标题在卷首／卷末间来回跳~~（**2026-12-09 已整体移除**，见下）。
   `reader-fixed-title` 仍在（测试与视觉锚点用），但标题区不再包 `GestureDetector`，
   点击标题无任何动作。
+  标题使用 `Noto Sans TC`，并回退到 `CBETA Supplement`，以正确显示经目标题中的
+  CBETA 增补平面字（如 D8980 的「𡨋」）。
   - **移除原因（低端机跳转太慢，方案不彻底）**：阅读列表是**自订高度**的
     `ListView.builder`，`RenderSliverList.performLayout` 必须从当前第一个区块一路建到
     目标边界才能算出真实高度，所以 `jumpTo(0)`／`jumpTo(maxScrollExtent)` 会把**整卷**
