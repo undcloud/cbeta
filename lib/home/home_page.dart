@@ -2481,6 +2481,19 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
       _serverSlowTimer?.cancel();
       _serverSlowTimer = null;
       if (!mounted || token != requestToken) return;
+      // 增補平面字（如 𡨋）可能不在部分遠端索引的查詢詞結果中。
+      // 聯網返回 0 筆且沒有篩選時，改掃已下載經文；本地索引本身仍逐 rune
+      // 比對，能補上遠端漏掉的特殊字形。
+      if (batch.results.isEmpty &&
+          batch.totalFound == 0 &&
+          _appliedFacetSelection.isEmpty) {
+        final hasLocal = await _hasLocalVolumes();
+        if (!mounted || token != requestToken) return;
+        if (hasLocal) {
+          await _applyOfflineKeywordResults(query, token);
+          return;
+        }
+      }
       _stopOfflineScan();
       final serverFacet = buildFacetDataFromServer(batch.facetRaw);
       final prune =

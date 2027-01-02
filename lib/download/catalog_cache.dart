@@ -271,6 +271,48 @@ bool isOrderedSubsequence(String title, String query) {
   return false;
 }
 
+/// Rune-safe string helpers for catalog titles containing supplementary-plane
+/// characters such as 𡨋. Dart String is UTF-16, so substring-based matching
+/// can split the character even though the character itself is complete.
+bool runeEquals(String left, String right) {
+  final leftRunes = left.runes.toList();
+  final rightRunes = right.runes.toList();
+  if (leftRunes.length != rightRunes.length) return false;
+  for (var i = 0; i < leftRunes.length; i++) {
+    if (leftRunes[i] != rightRunes[i]) return false;
+  }
+  return true;
+}
+
+bool runeStartsWith(String text, String prefix) {
+  if (prefix.isEmpty) return true;
+  final textRunes = text.runes.toList();
+  final prefixRunes = prefix.runes.toList();
+  if (prefixRunes.length > textRunes.length) return false;
+  for (var i = 0; i < prefixRunes.length; i++) {
+    if (textRunes[i] != prefixRunes[i]) return false;
+  }
+  return true;
+}
+
+bool runeContains(String text, String needle) {
+  if (needle.isEmpty) return true;
+  final textRunes = text.runes.toList();
+  final needleRunes = needle.runes.toList();
+  if (needleRunes.length > textRunes.length) return false;
+  for (var start = 0; start <= textRunes.length - needleRunes.length; start++) {
+    var matches = true;
+    for (var i = 0; i < needleRunes.length; i++) {
+      if (textRunes[start + i] != needleRunes[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return true;
+  }
+  return false;
+}
+
 /// 優先本地已下載的版本，解碼失敗或為空時退回安裝包內的資產。
 ///
 /// 「本地檔損壞」的判定依據是解碼結果，所以這個判定跟著解碼一起放進
@@ -490,11 +532,12 @@ class CatalogCache extends ChangeNotifier {
       final title = entry.title.toLowerCase();
       // 經目查詢只按編號與書名匹配；作譯者／朝代有獨立的分頁入口。
       var rank = 3;
-      if (workId == query || title == query) {
+      if (runeEquals(workId, query) || runeEquals(title, query)) {
         rank = 0;
-      } else if (title.startsWith(query) || workId.startsWith(query)) {
+      } else if (runeStartsWith(title, query) ||
+          runeStartsWith(workId, query)) {
         rank = 1;
-      } else if (!workId.contains(query) && !title.contains(query)) {
+      } else if (!runeContains(workId, query) && !runeContains(title, query)) {
         // 連續包含也沒命中時，放寬為保序子序列（rank 4）：查詢的每個字按
         // 順序出現在書名中即可，允許中間隔字，讓「地藏經」這類口語簡稱能
         // 命中《地藏菩薩本願經》。只對書名做，編號的子序列沒有意義。

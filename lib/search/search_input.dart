@@ -7,6 +7,15 @@ import 'conversion.dart';
 import 'goto.dart';
 import 'history.dart';
 
+/// 輸入框與候選都要能顯示增補平面字（如 `𡖉`／`𨑒`）與悉曇替代码位：
+/// 主題預設字型沒有這些字形，會畫成方框，複製時也看不出貼上了什麼。
+/// `CBETA Supplement` 只收錄生僻碼位（不含常用漢字），放進 fallback
+/// 不會改變既有字體風格。公有字典字體包（`Dict HanaMin`）僅作用於詞典
+/// 條目渲染，不進全域輸入框。
+const TextStyle kScriptureInputStyle = TextStyle(
+  fontFamilyFallback: ['CBETA Supplement'],
+);
+
 class SearchInput extends StatefulWidget {
   const SearchInput({
     super.key,
@@ -479,6 +488,18 @@ class _SearchInputState extends State<SearchInput> {
     });
   }
 
+  /// 呼叫端樣式 + 增補平面字 fallback（方框字多半就是缺這條 fallback）。
+  TextStyle? _inputStyle() {
+    final style = widget.style;
+    if (style == null) return kScriptureInputStyle;
+    if (style.fontFamilyFallback?.contains('CBETA Supplement') ?? false) {
+      return style;
+    }
+    return style.copyWith(
+      fontFamilyFallback: [...?style.fontFamilyFallback, 'CBETA Supplement'],
+    );
+  }
+
   Widget _buildChoiceTile(SearchChoice choice) {
     final labels = <String>[
       if (choice.isSimplified) _text('簡體'),
@@ -489,7 +510,12 @@ class _SearchInputState extends State<SearchInput> {
     final selected = _selectedText == choice.text;
     return ListTile(
       dense: true,
-      title: Text(choice.text, maxLines: 1, overflow: TextOverflow.ellipsis),
+      title: Text(
+        choice.text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: kScriptureInputStyle,
+      ),
       subtitle: labels.isEmpty
           ? null
           : Text(
@@ -599,7 +625,7 @@ class _SearchInputState extends State<SearchInput> {
         autofocus: widget.autofocus,
         enabled: widget.enabled,
         textInputAction: widget.textInputAction,
-        style: widget.style,
+        style: _inputStyle(),
         decoration: widget.decoration,
         onChanged: (value) {
           _selectedText = null;
