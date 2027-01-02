@@ -43,6 +43,27 @@ class FodictCatalogException implements Exception {
   String toString() => message;
 }
 
+/// 清單頂層的 `font_pack`：公有字典字體包（dictfont.zip，HanaMin 子集）。
+/// 用戶安裝任何非內建詞典後，下載管理器等價於詞典的隱式下載。
+@immutable
+class FodictFontPack {
+  const FodictFontPack({
+    required this.version,
+    required this.file,
+    required this.zipSize,
+    required this.sha256,
+    required this.downloadUrl,
+    required this.available,
+  });
+
+  final int version;
+  final String file;
+  final int zipSize;
+  final String sha256;
+  final String downloadUrl;
+  final bool available;
+}
+
 class FodictCatalogService {
   FodictCatalogService._();
 
@@ -54,7 +75,19 @@ class FodictCatalogService {
   ];
 
   List<FodictRemoteDictionary>? _cache;
+  FodictFontPack? _fontPack;
   Future<List<FodictRemoteDictionary>>? _inflight;
+
+  /// 公有字典字體包資訊；需先成功 `load()`（詞典面板進入時都會拉）。
+  /// 清單沒有 font_pack 欄位（舊版發佈）時回 null，App 不下載。
+  Future<FodictFontPack?> fontPack({bool refresh = false}) async {
+    try {
+      await load(refresh: refresh);
+    } catch (_) {
+      // load 失敗時用舊快取，不另抛錯。
+    }
+    return _fontPack;
+  }
 
   Future<List<FodictRemoteDictionary>> load({bool refresh = false}) async {
     if (!refresh && _cache != null) return _cache!;
@@ -144,7 +177,23 @@ class FodictCatalogService {
       throw const FodictCatalogException('詞典清單為空');
     }
     dictionaries.sort((a, b) => a.id.compareTo(b.id));
+    _fontPack = _parseFontPack(decoded['font_pack']);
     return dictionaries;
+  }
+
+  static FodictFontPack? _parseFontPack(Object? raw) {
+    if (raw is! Map<String, dynamic>) return null;
+    final downloadUrl = (raw['download_url'] as String? ?? '').trim();
+    final file = (raw['file'] as String? ?? '').trim();
+    if (file.isEmpty || !_isTrustedUrl(downloadUrl)) return null;
+    return FodictFontPack(
+      version: _readInt(raw['version']),
+      file: file,
+      zipSize: _readInt(raw['zip_size']),
+      sha256: (raw['sha256'] as String? ?? '').trim().toLowerCase(),
+      downloadUrl: downloadUrl,
+      available: raw['available'] != false,
+    );
   }
 
   static final _validId = RegExp(r'^[0-9A-Za-z][0-9A-Za-z._-]*$');

@@ -25,6 +25,7 @@ import '../download/catalog_cache.dart';
 import '../settings/display_settings.dart';
 import '../feedback/feedback_dialog.dart';
 import '../app_update/app_update.dart';
+import '../dictionary/dictionary_font_loader.dart';
 import '../dictionary/dictionary_sticky_headers.dart';
 import '../reader/reader_page.dart';
 import '../reader/reader_store.dart';
@@ -720,6 +721,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
     WidgetsBinding.instance.addObserver(this);
     scriptureDisplaySettings.addListener(_onDisplaySettingsChanged);
     resultsScrollController.addListener(_onResultsScroll);
+    DictionaryFontLoader.revision.addListener(_onDictionaryFontRevision);
     _loadHomeSections();
     _fodictBaseDirTask = _loadFodictBaseDir();
     unawaited(_checkForAppUpdate(promptIfAvailable: true));
@@ -1351,6 +1353,12 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
         ],
       ),
     );
+  }
+
+  /// 公有字典字體註冊完成（啟動本地包/隱式下載後）→ 重建詞典分區，
+  /// 否則 keepAlive 快取的條目會永遠停在方框。
+  void _onDictionaryFontRevision() {
+    if (mounted) setState(() {});
   }
 
   void _onDisplaySettingsChanged() {
@@ -3321,6 +3329,7 @@ class ScriptureSearchPageState extends State<ScriptureSearchPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     scriptureDisplaySettings.removeListener(_onDisplaySettingsChanged);
+    DictionaryFontLoader.revision.removeListener(_onDictionaryFontRevision);
     offlineModeListenable.removeListener(_onOfflineModeChanged);
     _indexUpdate.removeListener(_onIndexUpdateChanged);
     _serverSlowTimer?.cancel();

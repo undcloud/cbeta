@@ -988,6 +988,8 @@ class AppLog {
     'dictionary.search': 'f1',
     'dictionary.warm': 'f2',
     'dictionary.suggest': 'f3',
+    'dictionary.loadFonts': 'f4',
+    'dictionary.syncFontPack': 'f5',
     'ai.search': 'i1',
     'catalog.load': 't1',
     'update.downloadApk': 'u1',

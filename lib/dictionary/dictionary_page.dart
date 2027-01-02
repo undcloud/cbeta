@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'dictionary_font_loader.dart';
 import '../dictionary/fodict_service.dart';
 import '../search/conversion.dart';
 import '../search/search_input.dart';
@@ -305,12 +306,16 @@ class _DictionarySearchPageState extends State<DictionarySearchPage> {
     FodictEntry entry,
     String Function(String) displayText,
   ) {
+    final fontFallback = DictionaryFontLoader.fallbackChain;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4),
       child: ExpansionTile(
         title: Text(
           displayText(entry.keyword),
-          style: const TextStyle(fontWeight: FontWeight.bold),
+          style: TextStyle(
+            fontWeight: FontWeight.bold,
+            fontFamilyFallback: fontFallback,
+          ),
         ),
         subtitle: Text(
           displayText(entry.dictionaryName),
@@ -325,7 +330,9 @@ class _DictionarySearchPageState extends State<DictionarySearchPage> {
               alignment: Alignment.centerLeft,
               child: SelectableText(
                 displayText(_cleanDefinition(entry.definition)),
-                style: Theme.of(context).textTheme.bodyMedium,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  fontFamilyFallback: fontFallback,
+                ),
               ),
             ),
           ),

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart' hide Text;
+import 'dictionary_font_loader.dart';
 import '../dictionary/fodict_service.dart';
 import '../common/text_patterns.dart';
 import '../widgets/display_text.dart';
@@ -298,7 +299,15 @@ class _HomepageDictionaryStickyHeaderState
     final entryKey = '${entry.dictionaryId}:${entry.keyword}';
     final isEntryExpanded = widget.expandedEntryKeys.contains(entryKey);
     final snippet = fodictDefinitionSnippet(entry.definition);
+    // 公有字典字體包（dictfont.zip）覆蓋全部詞典的生僻字缺口。
+    final fontFallback = DictionaryFontLoader.fallbackChain;
+    // 字體註冊後樣式欄位值不變，Flutter 會跳過重排版；把 revision 編進
+    // key 强制重建條目，解除舊方框。
+    final tileKey = ValueKey(
+      '$entryKey-${DictionaryFontLoader.revision.value}',
+    );
     return Column(
+      key: tileKey,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Divider(height: 1),
@@ -314,10 +323,11 @@ class _HomepageDictionaryStickyHeaderState
                     children: [
                       Text(
                         displayText(entry.keyword, widget.context),
-                        style: const TextStyle(
-                          color: Color(0xFF176B67),
+                        style: TextStyle(
+                          color: const Color(0xFF176B67),
                           fontWeight: FontWeight.w600,
                           fontSize: 15,
+                          fontFamilyFallback: fontFallback,
                         ),
                       ),
                       if (!isEntryExpanded && snippet.isNotEmpty)
@@ -325,10 +335,11 @@ class _HomepageDictionaryStickyHeaderState
                           snippet,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFF687671),
+                          style: TextStyle(
+                            color: const Color(0xFF687671),
                             fontSize: 14,
                             height: 1.6,
+                            fontFamilyFallback: fontFallback,
                           ),
                         ),
                     ],
@@ -352,7 +363,11 @@ class _HomepageDictionaryStickyHeaderState
                 cleanFodictDefinition(entry.definition),
                 widget.context,
               ),
-              style: const TextStyle(fontSize: 16, height: 1.8),
+              style: TextStyle(
+                fontSize: 16,
+                height: 1.8,
+                fontFamilyFallback: fontFallback,
+              ),
             ),
           ),
       ],

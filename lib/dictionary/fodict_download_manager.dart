@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'dictionary_font_loader.dart';
 import 'fodict_catalog.dart';
 import 'fodict_service.dart';
 
@@ -162,6 +163,14 @@ class FodictDownloadManager extends ChangeNotifier {
       _installedIds
         ..clear()
         ..addAll(await _scanInstalled());
+      final base = _baseDir;
+      if (base != null) {
+        unawaited(DictionaryFontLoader.ensureLoaded(base.path));
+        // 舊版本已裝過非內建詞典的用戶：啟動補一次公有字體包同步。
+        if (_installedIds.any((id) => !_bundledIds.contains(id))) {
+          unawaited(DictionaryFontLoader.syncPack(base.path));
+        }
+      }
       _queue
         ..clear()
         ..addAll(_loadQueue());
@@ -318,6 +327,15 @@ class FodictDownloadManager extends ChangeNotifier {
       try {
         await _ensureDownloaded(task);
         await _install(task);
+        final installedBase = _baseDir;
+        if (installedBase != null) {
+          // 非內建詞典安裝成功 → 隱式同步公有字典字體包（失敗不影響詞典本身）。
+          if (!_bundledIds.contains(task.id)) {
+            unawaited(DictionaryFontLoader.syncPack(installedBase.path));
+          } else {
+            unawaited(DictionaryFontLoader.ensureLoaded(installedBase.path));
+          }
+        }
 
         _installedIds.add(task.id);
         final stamp = task.updatedAt.isNotEmpty

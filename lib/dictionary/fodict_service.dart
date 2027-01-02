@@ -183,6 +183,8 @@ class FodictService {
     '027.wyhbjy-j': '無量義經',
     '028.fhchb-j': '梵漢詞彙表',
     '030.dila-dingfubao': '丁福保佛學大辭典',
+    '042.cedict': '漢語詞典（CC-CEDICT 繁中拼音）',
+    '043.kangxi': '康熙字典',
   };
 
   static const assetDictionaryIds = ['030.dila-dingfubao'];

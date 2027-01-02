@@ -2,8 +2,45 @@
 
 > 最后核对：`lib/dictionary/dictionary_sticky_headers.dart`（服务层
 > `fodict_service.dart`、key 索引 `fodict_key_index.dart`、目录
-> `fodict_catalog.dart`、下载 `fodict_download_manager.dart`、旧页
-> `dictionary_page.dart`）。
+> `fodict_catalog.dart`、下载 `fodict_download_manager.dart`、扩展字体
+> `dictionary_font_loader.dart`、旧页 `dictionary_page.dart`）。
+
+## dictionary_font_loader.dart：公有字典字体包（dictfont.zip）
+
+内建 `CBETA Supplement`（1.4 万字）之外，各词典的生僻字缺口（康熙头字
+2.4 万个扩展 B 区、CEDICT 零星扩展 A 区等，43 部并集约 24,533 码位）由
+**一个公有字体包**统一覆盖，不再随单个词典打包：
+
+- 发布侧 `cbeta-fodict/tools/make_dict_fontpack.py` 扫描 `fodict/*/fodict.dat`
+  全部 key+正文 → 子集化花园明朝（max32002/max-hana，SIL OFL）→
+  `fodict_zip/dictfont.zip`（HanaMinA/B-dict.ttf ≈7.7 MB + font_pack.json +
+  OFL）。新增/更新词典后重跑并 `generate_manifest.py --font-pack-version N`
+  bump 版本即可。
+- 清单顶层 `font_pack: {version, file, zip_size, sha256, download_url,
+  available}`；`fodict_catalog.dart` 解析为 `FodictFontPack`，缺字段=旧发布，
+  App 不下载（向后兼容）。
+- 触发（`fodict_download_manager.dart`）：
+  - 启动 `initialize()` → `ensureLoaded()` 本地有包就注册，不触网；
+  - 每次**非内建**词典安装成功 → `syncPack()` 隐式下载（Range 断点续传、
+    sha256 校验、isolate 解压到 `<baseDir>/_fontpack/`、写 version.txt、
+    FontLoader 注册为 `Dict HanaMin`）。失败静默，下次安装再触发。
+  - `_fontpack` 以 `_` 开头，`_validDictionaryId` 天然不会把它当词典。
+- 渲染 fallback 链统一 `DictionaryFontLoader.fallbackChain` =
+  `['CBETA Supplement', 'Dict HanaMin']`，接入 sticky headers 词条 tile、
+  dictionary_page、work_picker 词典 tile（scriptureTextStyle 链尾追加）。
+  主题字体/Supplement 有字形时轮不到第三级，对既有显示零影响；未下载
+  包时字族不存在，引擎自动忽略。
+- **注册后刷新**：`DictionaryFontLoader.revision`（ValueNotifier）在注册
+  成功后递增；home_page 与 work_picker 监听并 `setState`。仅有 setState
+  还不够——fallback 链是常量、样式值不变时 Flutter 会跳过重排版，因此
+  词典 tile 的 `ValueKey` 把 `revision.value` 编进 key，强制重建文本子树
+  重新选字体，解除 keepAlive 缓存里的旧方框。
+- **旧随包迁移**：`ensureLoaded` 若 `_fontpack` 不存在，回退扫描各词典
+  目录顶层 `*.ttf`（旧版 043.kangxi.zip 内嵌的 HanaMin*-kangxi.ttf）直接
+  注册（version 0），之后 syncPack 拿到公有包再覆盖注册。
+- **悉昙/兰札不进字典链**：实测其 PUA 码位全为空字形（0 轮廓），放进
+  只会把方框变空白；字典里的 PUA（011/016 等 1,678 处）维持方框。
+- callCodes：`f4`=loadFonts（本地注册）、`f5`=syncFontPack（下载同步）。
 
 ## dictionary_sticky_headers.dart
 

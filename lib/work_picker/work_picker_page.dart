@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../cbeta_api_headers.dart';
 import '../common/app_log.dart';
+import '../dictionary/dictionary_font_loader.dart';
 import '../dictionary/fodict_catalog.dart';
 import '../dictionary/fodict_download_manager.dart';
 import '../dictionary/fodict_service.dart';
@@ -222,6 +223,7 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     );
     _lastFodictInstallRevision = fodictDownloadManager.installRevision;
     fodictDownloadManager.addListener(_onFodictDownloadManagerChanged);
+    DictionaryFontLoader.revision.addListener(_onDictionaryFontRevision);
     CatalogCache.instance.addListener(_onCatalogReloaded);
     if (widget.initialDictionaryQuery != null &&
         widget.initialDictionaryQuery!.isNotEmpty) {
@@ -379,6 +381,11 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     if (dictionarySelectionExpanded) setState(() {});
   }
 
+  /// 公有字典字體註冊完成 → 重建詞典條目，解除 keepAlive 快取的方框。
+  void _onDictionaryFontRevision() {
+    if (mounted) setState(() {});
+  }
+
   void _onCatalogReloaded() {
     if (!mounted) return;
     unawaited(_reloadCatalogAfterUpdate());
@@ -427,6 +434,11 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     }
     await _loadRemoteDictionaries();
     if (!mounted) return;
+    // 開面板也是字體包的補下載時機（啟動靜默下載可能因網路失敗過）。
+    final fontBaseDir = _fodictBaseDir;
+    if (fontBaseDir != null && fontBaseDir.isNotEmpty) {
+      unawaited(DictionaryFontLoader.syncPack(fontBaseDir));
+    }
 
     final downloadable = _remoteDictionaries
         .where(
@@ -2181,8 +2193,18 @@ class _WorkPickerPageState extends State<WorkPickerPage>
   Widget _buildDictionaryKeywordTile(FodictEntry entry) {
     final entryKey = '${entry.dictionaryId}:${entry.keyword}';
     final isEntryExpanded = _expandedEntryKeys.contains(entryKey);
-    final bodyStyle = scriptureTextStyle(scriptureDisplaySettings);
+    final bodyStyle = scriptureTextStyle(scriptureDisplaySettings).copyWith(
+      fontFamilyFallback: [
+        ...?scriptureTextStyle(scriptureDisplaySettings).fontFamilyFallback,
+        ...DictionaryFontLoader.packFamilies,
+      ],
+    );
+    // 字體註冊後强制重建條目（樣式欄位值相同不會觸發重排版）。
+    final tileKey = ValueKey(
+      '$entryKey-${DictionaryFontLoader.revision.value}',
+    );
     return Column(
+      key: tileKey,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Divider(height: 1),
@@ -2570,6 +2592,7 @@ class _WorkPickerPageState extends State<WorkPickerPage>
     unawaited(_saveSnapshot());
     _tabController.dispose();
     fodictDownloadManager.removeListener(_onFodictDownloadManagerChanged);
+    DictionaryFontLoader.revision.removeListener(_onDictionaryFontRevision);
     CatalogCache.instance.removeListener(_onCatalogReloaded);
     creatorController.dispose();
     tocController.dispose();
